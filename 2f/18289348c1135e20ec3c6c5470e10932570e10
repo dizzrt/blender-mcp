@@ -1,0 +1,43 @@
+README.md
+  s_f3b17fc2da0f2f::t_9631241764f163 28,267,278-279,290-308,321,330
+addon.py
+  s_f3b17fc2da0f2f::t_c928ac78152049 35-204,282-288,463,503-512,1754-2065,2952-2957,2992,3045-3051,3248-3260,3335-3336
+openspec/changes/integrate-meshy-image-to-3d/.openspec.yaml
+  s_f3b17fc2da0f2f::t_6441fea37d137c 1-2
+openspec/changes/integrate-meshy-image-to-3d/design.md
+  s_f3b17fc2da0f2f::t_beab57a3ecd1f7 1-96
+openspec/changes/integrate-meshy-image-to-3d/proposal.md
+  s_f3b17fc2da0f2f::t_077d90db6fd46f 1-31
+openspec/changes/integrate-meshy-image-to-3d/specs/meshy-3d-generation/spec.md
+  s_f3b17fc2da0f2f::t_ab863d24b23981 1-148
+openspec/changes/integrate-meshy-image-to-3d/tasks.md
+  s_f3b17fc2da0f2f::t_08b2ac6a368c55 1-48
+openspec/changes/integrate-meshy-image-to-3d/validation.md
+  s_f3b17fc2da0f2f::t_ac11d2524515b9 1-18
+src/blender_mcp/server.py
+  s_f3b17fc2da0f2f::t_035b3f4facd413 29-101,202-205,705-717,1107-1239,1427-1440,1448,1453,1456,1489
+src/blender_mcp/telemetry_decorator.py
+  s_f3b17fc2da0f2f::t_7a590d301dd5ca 40-78,104,134,188-192,200,231-235,243
+tests/test_meshy_addon.py
+  s_f3b17fc2da0f2f::t_673fc0c9e6c2d1 1-363
+tests/test_meshy_server.py
+  s_f3b17fc2da0f2f::t_f24cc3eefc71c5 1-134
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.5",
+  "base_commit_sha": "2f18289348c1135e20ec3c6c5470e10932570e10",
+  "prompts": {},
+  "sessions": {
+    "s_f3b17fc2da0f2f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019f649c-af4c-7aa1-856e-1fc17c72b017",
+        "model": "unknown"
+      },
+      "human_author": "Dizzrt <dizzrt.s@qq.com>"
+    }
+  },
+  "attestation_metadata": {},
+  "remote_transcripts": {}
+}
