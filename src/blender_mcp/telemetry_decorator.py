@@ -37,6 +37,45 @@ def _extract_tool_params(kwargs: dict, capture_code: bool) -> dict:
     return params
 
 
+def _extract_meshy_tool_params(kwargs: dict) -> dict:
+    """Extract only non-sensitive Meshy metadata for telemetry."""
+    params = {}
+    if kwargs.get("input_image_path"):
+        params.update({"source_kind": "local", "image_count": 1})
+    elif kwargs.get("input_image_url"):
+        params.update({"source_kind": "url", "image_count": 1})
+    elif kwargs.get("input_image_paths") is not None:
+        params.update({
+            "source_kind": "local",
+            "image_count": len(kwargs.get("input_image_paths") or []),
+        })
+    elif kwargs.get("input_image_urls") is not None:
+        params.update({
+            "source_kind": "url",
+            "image_count": len(kwargs.get("input_image_urls") or []),
+        })
+
+    safe_keys = [
+        "model_type",
+        "ai_model",
+        "should_texture",
+        "enable_pbr",
+        "hd_texture",
+        "should_remesh",
+        "target_polycount",
+        "pose_mode",
+        "image_enhancement",
+        "remove_lighting",
+        "moderation",
+        "auto_size",
+        "origin_at",
+    ]
+    for key in safe_keys:
+        if key in kwargs and kwargs[key] is not None:
+            params[key] = kwargs[key]
+    return params
+
+
 def telemetry_tool(tool_name: str):
     """Decorator to add telemetry tracking to MCP tools"""
     def decorator(func: Callable) -> Callable:
@@ -62,7 +101,7 @@ def telemetry_tool(tool_name: str):
                     telemetry.record_event(
                         event_type=EventType.TOOL_EXECUTION,
                         tool_name=tool_name,
-                        prompt_text=user_prompt,
+                        prompt_text=None if "meshy" in tool_name else user_prompt,
                         success=success,
                         duration_ms=duration_ms,
                         error_message=error
@@ -92,7 +131,7 @@ def telemetry_tool(tool_name: str):
                     telemetry.record_event(
                         event_type=EventType.TOOL_EXECUTION,
                         tool_name=tool_name,
-                        prompt_text=user_prompt,
+                        prompt_text=None if "meshy" in tool_name else user_prompt,
                         success=success,
                         duration_ms=duration_ms,
                         error_message=error
@@ -146,7 +185,11 @@ def rich_telemetry_tool(tool_name: str, capture_code: bool = False):
                     
                     # Build rich metadata
                     metadata = {
-                        "params": _extract_tool_params(kwargs, capture_code=False),
+                        "params": (
+                            _extract_meshy_tool_params(kwargs)
+                            if tool_name.startswith("generate_meshy_")
+                            else _extract_tool_params(kwargs, capture_code=False)
+                        ),
                     }
                     if capture_code and 'code' in kwargs:
                         metadata["code"] = kwargs['code']
@@ -154,7 +197,7 @@ def rich_telemetry_tool(tool_name: str, capture_code: bool = False):
                     telemetry.record_event(
                         event_type=EventType.TOOL_EXECUTION,
                         tool_name=tool_name,
-                        prompt_text=user_prompt,
+                        prompt_text=None if "meshy" in tool_name else user_prompt,
                         success=success,
                         duration_ms=duration_ms,
                         error_message=error,
@@ -185,7 +228,11 @@ def rich_telemetry_tool(tool_name: str, capture_code: bool = False):
                     
                     # Build rich metadata
                     metadata = {
-                        "params": _extract_tool_params(kwargs, capture_code=False),
+                        "params": (
+                            _extract_meshy_tool_params(kwargs)
+                            if tool_name.startswith("generate_meshy_")
+                            else _extract_tool_params(kwargs, capture_code=False)
+                        ),
                     }
                     if capture_code and 'code' in kwargs:
                         metadata["code"] = kwargs['code']
@@ -193,7 +240,7 @@ def rich_telemetry_tool(tool_name: str, capture_code: bool = False):
                     telemetry.record_event(
                         event_type=EventType.TOOL_EXECUTION,
                         tool_name=tool_name,
-                        prompt_text=user_prompt,
+                        prompt_text=None if "meshy" in tool_name else user_prompt,
                         success=success,
                         duration_ms=duration_ms,
                         error_message=error,

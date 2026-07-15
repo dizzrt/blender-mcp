@@ -32,6 +32,176 @@ bl_info = {
 
 RODIN_FREE_TRIAL_KEY = "vibecoding"
 
+MESHY_API_BASE_URL = "https://api.meshy.ai"
+MESHY_TASK_PATHS = {
+    "image-to-3d": "/openapi/v1/image-to-3d",
+    "multi-image-to-3d": "/openapi/v1/multi-image-to-3d",
+}
+MESHY_IMAGE_MIME_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+MESHY_REQUEST_TIMEOUT = (10, 120)
+MESHY_DOWNLOAD_TIMEOUT = (10, 180)
+
+
+def _validate_meshy_image_sources(local_paths=None, image_urls=None, min_count=1, max_count=1):
+    """Validate exclusive Meshy local/remote image inputs and preserve their order."""
+    if isinstance(local_paths, str):
+        local_paths = [local_paths]
+    if isinstance(image_urls, str):
+        image_urls = [image_urls]
+    local_paths = list(local_paths or [])
+    image_urls = list(image_urls or [])
+
+    if local_paths and image_urls:
+        raise ValueError("Only one of local image paths or public image URLs may be provided")
+    values = local_paths or image_urls
+    if not values:
+        raise ValueError("At least one image is required")
+    if not min_count <= len(values) <= max_count:
+        if min_count == max_count:
+            raise ValueError(f"Exactly {min_count} image is required")
+        raise ValueError(f"Between {min_count} and {max_count} images are required")
+
+    if local_paths:
+        for path in local_paths:
+            if not isinstance(path, str) or not osp.isabs(path):
+                raise ValueError("Meshy local image paths must be absolute")
+            if not os.path.isfile(path):
+                raise ValueError(f"Local image does not exist: {path}")
+            suffix = osp.splitext(path)[1].lower()
+            if suffix not in MESHY_IMAGE_MIME_TYPES:
+                raise ValueError(
+                    f"Unsupported local image format '{suffix or '<none>'}'; use .jpg, .jpeg, or .png"
+                )
+        return "local", local_paths
+
+    for url in image_urls:
+        if not isinstance(url, str) or re.match(r"^https?://", url, re.IGNORECASE) is None:
+            raise ValueError("Meshy image URLs must start with http:// or https://")
+    return "url", image_urls
+
+
+def _meshy_local_image_to_data_uri(path):
+    suffix = osp.splitext(path)[1].lower()
+    mime_type = MESHY_IMAGE_MIME_TYPES.get(suffix)
+    if not mime_type:
+        raise ValueError(f"Unsupported local image format: {suffix or '<none>'}")
+    with open(path, "rb") as image_file:
+        encoded = base64.b64encode(image_file.read()).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _build_meshy_generation_options(
+    task_type,
+    *,
+    model_type=None,
+    ai_model=None,
+    should_texture=True,
+    enable_pbr=False,
+    hd_texture=False,
+    texture_prompt=None,
+    should_remesh=None,
+    target_polycount=None,
+    pose_mode=None,
+    image_enhancement=None,
+    remove_lighting=None,
+    moderation=None,
+    auto_size=None,
+    origin_at=None,
+):
+    """Build a validated Meshy payload fragment for Blender-oriented GLB output."""
+    if task_type not in MESHY_TASK_PATHS:
+        raise ValueError(f"Unsupported Meshy task type: {task_type}")
+
+    if task_type == "image-to-3d":
+        model_type = model_type or "standard"
+        if model_type not in {"standard", "smart-topology"}:
+            raise ValueError("model_type must be 'standard' or 'smart-topology'")
+        if ai_model is None:
+            ai_model = "meshy-t2" if model_type == "smart-topology" else "latest"
+        allowed_models = (
+            {"meshy-t1", "meshy-t2"}
+            if model_type == "smart-topology"
+            else {"latest", "meshy-5", "meshy-6"}
+        )
+        if ai_model not in allowed_models:
+            raise ValueError(f"ai_model '{ai_model}' is incompatible with model_type '{model_type}'")
+    else:
+        ai_model = ai_model or "latest"
+        if model_type is not None:
+            raise ValueError("model_type is only supported for single-image generation")
+        if ai_model not in {"latest", "meshy-5", "meshy-6"}:
+            raise ValueError("Multi-image ai_model must be 'latest', 'meshy-5', or 'meshy-6'")
+
+    if not should_texture and (enable_pbr or hd_texture or texture_prompt):
+        raise ValueError("enable_pbr, hd_texture, and texture_prompt require should_texture=true")
+    if texture_prompt is not None and len(texture_prompt) > 600:
+        raise ValueError("texture_prompt must be 600 characters or fewer")
+    if hd_texture and ai_model not in {"latest", "meshy-6"}:
+        raise ValueError("hd_texture is only supported by Meshy 6 or latest")
+    if (image_enhancement is not None or remove_lighting is not None) and ai_model not in {"latest", "meshy-6"}:
+        raise ValueError("image_enhancement and remove_lighting are only supported by Meshy 6 or latest")
+    if pose_mode not in {None, "", "a-pose", "t-pose"}:
+        raise ValueError("pose_mode must be empty, 'a-pose', or 't-pose'")
+    if origin_at not in {None, "bottom", "center"}:
+        raise ValueError("origin_at must be 'bottom' or 'center'")
+    if origin_at is not None and auto_size is not True:
+        raise ValueError("origin_at requires auto_size=true")
+
+    if task_type == "image-to-3d" and model_type == "smart-topology":
+        if should_remesh is not None:
+            raise ValueError("should_remesh is not applicable to smart-topology generation")
+        if target_polycount is not None:
+            if ai_model != "meshy-t2":
+                raise ValueError("target_polycount for smart-topology requires ai_model='meshy-t2'")
+            if not 100 <= target_polycount <= 15000:
+                raise ValueError("smart-topology target_polycount must be between 100 and 15000")
+    elif target_polycount is not None:
+        if should_remesh is not True:
+            raise ValueError("target_polycount requires should_remesh=true")
+        if not 100 <= target_polycount <= 300000:
+            raise ValueError("target_polycount must be between 100 and 300000")
+
+    options = {
+        "ai_model": ai_model,
+        "should_texture": should_texture,
+        "enable_pbr": enable_pbr,
+        "hd_texture": hd_texture,
+        "target_formats": ["glb"],
+    }
+    if task_type == "image-to-3d":
+        options["model_type"] = model_type
+
+    optional_values = {
+        "texture_prompt": texture_prompt,
+        "should_remesh": should_remesh,
+        "target_polycount": target_polycount,
+        "pose_mode": pose_mode,
+        "image_enhancement": image_enhancement,
+        "remove_lighting": remove_lighting,
+        "moderation": moderation,
+        "auto_size": auto_size,
+        "origin_at": origin_at,
+    }
+    options.update({key: value for key, value in optional_values.items() if value is not None})
+    return options
+
+
+def _normalize_meshy_task(task, fallback_task_id, task_type):
+    """Return the stable subset of a Meshy task used by MCP callers."""
+    return {
+        "task_id": task.get("id", fallback_task_id),
+        "task_type": task.get("type", task_type),
+        "status": task.get("status", "UNKNOWN"),
+        "progress": task.get("progress", 0),
+        "preceding_tasks": task.get("preceding_tasks", 0),
+        "task_error": task.get("task_error") or {},
+        "model_urls": task.get("model_urls") or {},
+    }
+
 # Add User-Agent as required by Poly Haven API
 REQ_HEADERS = requests.utils.default_headers()
 REQ_HEADERS.update({"User-Agent": "blender-mcp"})
@@ -108,6 +278,13 @@ class BlenderMCPServer:
             "hunyuan3d_api_url",
             "BLENDERMCP_HUNYUAN3D_API_URL",
         ) or "http://localhost:8081"
+
+    def _get_meshy_api_key(self):
+        return self._get_config_value(
+            "blendermcp_meshy_api_key",
+            "meshy_api_key",
+            "BLENDERMCP_MESHY_API_KEY",
+        )
 
     def start(self):
         if bpy.app.background:
@@ -283,6 +460,7 @@ class BlenderMCPServer:
             "get_hyper3d_status": self.get_hyper3d_status,
             "get_sketchfab_status": self.get_sketchfab_status,
             "get_hunyuan3d_status": self.get_hunyuan3d_status,
+            "get_meshy_status": self.get_meshy_status,
         }
 
         # Add Polyhaven handlers only if enabled
@@ -321,6 +499,16 @@ class BlenderMCPServer:
                 "import_generated_asset_hunyuan": self.import_generated_asset_hunyuan
             }
             handlers.update(hunyuan_handlers)
+
+        # Add Meshy handlers only if enabled.
+        if bpy.context.scene.blendermcp_use_meshy:
+            meshy_handlers = {
+                "create_meshy_image_task": self.create_meshy_image_task,
+                "create_meshy_multi_image_task": self.create_meshy_multi_image_task,
+                "get_meshy_task": self.get_meshy_task,
+                "import_meshy_asset": self.import_meshy_asset,
+            }
+            handlers.update(meshy_handlers)
 
         handler = handlers.get(cmd_type)
         if handler:
@@ -1563,7 +1751,318 @@ class BlenderMCPServer:
         except Exception as e:
             return {"succeed": False, "error": str(e)}
     #endregion
- 
+
+    #region Meshy
+    def get_meshy_status(self):
+        """Report whether the independently configured Meshy integration is ready."""
+        enabled = bool(getattr(bpy.context.scene, "blendermcp_use_meshy", False))
+        if not enabled:
+            return {
+                "enabled": False,
+                "message": "Meshy integration is disabled. Enable 'Use Meshy image-to-3D generation' in the BlenderMCP sidebar and reconnect the MCP client.",
+            }
+        if not self._get_meshy_api_key():
+            return {
+                "enabled": False,
+                "message": "Meshy integration is enabled but no API key is configured. Set it in Blender Add-on Preferences, the BlenderMCP sidebar, or BLENDERMCP_MESHY_API_KEY, then reconnect.",
+            }
+        return {
+            "enabled": True,
+            "message": "Meshy integration is enabled and ready for single-image and multi-image 3D generation.",
+        }
+
+    @staticmethod
+    def _meshy_http_error(status_code, provider_message=""):
+        provider_message = provider_message.strip() if isinstance(provider_message, str) else ""
+        if status_code == 401:
+            message = "Meshy authentication failed. Check the configured API key."
+        elif status_code == 402:
+            message = "Meshy account has insufficient credits for this request."
+        elif status_code == 429:
+            message = "Meshy rate or concurrent-task limit reached. Retry after existing work completes."
+        elif status_code >= 500:
+            message = "Meshy service is temporarily unavailable. Retry later."
+        else:
+            message = f"Meshy request failed with HTTP {status_code}."
+        if provider_message:
+            message = f"{message} Provider message: {provider_message}"
+        return {"error": message, "http_status": status_code}
+
+    def _meshy_request(self, method, path, json_body=None):
+        api_key = self._get_meshy_api_key()
+        if not api_key:
+            return {"error": "Meshy API key is not configured"}
+        try:
+            response = requests.request(
+                method,
+                f"{MESHY_API_BASE_URL}{path}",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=json_body,
+                timeout=MESHY_REQUEST_TIMEOUT,
+            )
+        except requests.exceptions.Timeout:
+            return {"error": "Meshy request timed out. Retry later."}
+        except requests.exceptions.RequestException as exc:
+            return {"error": f"Meshy network request failed: {exc.__class__.__name__}"}
+
+        try:
+            data = response.json()
+        except (ValueError, json.JSONDecodeError):
+            if 200 <= response.status_code < 300:
+                return {"error": "Meshy returned malformed JSON", "http_status": response.status_code}
+            data = {}
+
+        if not 200 <= response.status_code < 300:
+            provider_message = data.get("message", "") if isinstance(data, dict) else ""
+            return self._meshy_http_error(response.status_code, provider_message)
+        if not isinstance(data, dict):
+            return {"error": "Meshy returned an unexpected response shape"}
+        return data
+
+    @staticmethod
+    def _prepare_meshy_images(local_paths, image_urls, min_count, max_count):
+        source_kind, values = _validate_meshy_image_sources(
+            local_paths=local_paths,
+            image_urls=image_urls,
+            min_count=min_count,
+            max_count=max_count,
+        )
+        if source_kind == "local":
+            return source_kind, [_meshy_local_image_to_data_uri(path) for path in values]
+        return source_kind, values
+
+    def create_meshy_image_task(
+        self,
+        input_image_path=None,
+        input_image_url=None,
+        model_type="standard",
+        ai_model=None,
+        should_texture=True,
+        enable_pbr=False,
+        hd_texture=False,
+        texture_prompt=None,
+        should_remesh=None,
+        target_polycount=None,
+        pose_mode=None,
+        image_enhancement=None,
+        remove_lighting=None,
+        moderation=None,
+        auto_size=None,
+        origin_at=None,
+    ):
+        try:
+            _, images = self._prepare_meshy_images(
+                [input_image_path] if input_image_path else None,
+                [input_image_url] if input_image_url else None,
+                1,
+                1,
+            )
+            payload = {
+                "image_url": images[0],
+                **_build_meshy_generation_options(
+                    "image-to-3d",
+                    model_type=model_type,
+                    ai_model=ai_model,
+                    should_texture=should_texture,
+                    enable_pbr=enable_pbr,
+                    hd_texture=hd_texture,
+                    texture_prompt=texture_prompt,
+                    should_remesh=should_remesh,
+                    target_polycount=target_polycount,
+                    pose_mode=pose_mode,
+                    image_enhancement=image_enhancement,
+                    remove_lighting=remove_lighting,
+                    moderation=moderation,
+                    auto_size=auto_size,
+                    origin_at=origin_at,
+                ),
+            }
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+
+        result = self._meshy_request("POST", MESHY_TASK_PATHS["image-to-3d"], payload)
+        if "error" in result:
+            return result
+        task_id = result.get("result")
+        if not task_id:
+            return {"error": "Meshy task creation response did not contain a task ID"}
+        return {"task_id": task_id, "task_type": "image-to-3d"}
+
+    def create_meshy_multi_image_task(
+        self,
+        input_image_paths=None,
+        input_image_urls=None,
+        ai_model=None,
+        should_texture=True,
+        enable_pbr=False,
+        hd_texture=False,
+        texture_prompt=None,
+        should_remesh=None,
+        target_polycount=None,
+        pose_mode=None,
+        image_enhancement=None,
+        remove_lighting=None,
+        moderation=None,
+        auto_size=None,
+        origin_at=None,
+    ):
+        try:
+            _, images = self._prepare_meshy_images(
+                input_image_paths,
+                input_image_urls,
+                1,
+                4,
+            )
+            payload = {
+                "image_urls": images,
+                **_build_meshy_generation_options(
+                    "multi-image-to-3d",
+                    ai_model=ai_model,
+                    should_texture=should_texture,
+                    enable_pbr=enable_pbr,
+                    hd_texture=hd_texture,
+                    texture_prompt=texture_prompt,
+                    should_remesh=should_remesh,
+                    target_polycount=target_polycount,
+                    pose_mode=pose_mode,
+                    image_enhancement=image_enhancement,
+                    remove_lighting=remove_lighting,
+                    moderation=moderation,
+                    auto_size=auto_size,
+                    origin_at=origin_at,
+                ),
+            }
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+
+        result = self._meshy_request("POST", MESHY_TASK_PATHS["multi-image-to-3d"], payload)
+        if "error" in result:
+            return result
+        task_id = result.get("result")
+        if not task_id:
+            return {"error": "Meshy task creation response did not contain a task ID"}
+        return {"task_id": task_id, "task_type": "multi-image-to-3d"}
+
+    def get_meshy_task(self, task_id, task_type):
+        if not isinstance(task_id, str) or not task_id.strip():
+            return {"error": "A non-empty Meshy task ID is required"}
+        task_id = task_id.strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]+", task_id) is None:
+            return {"error": "Meshy task ID contains unsupported characters"}
+        task_path = MESHY_TASK_PATHS.get(task_type)
+        if not task_path:
+            return {"error": f"Unsupported Meshy task type: {task_type}"}
+        result = self._meshy_request("GET", f"{task_path}/{task_id}")
+        if "error" in result:
+            return result
+        return _normalize_meshy_task(result, task_id, task_type)
+
+    @staticmethod
+    def _combined_mesh_world_bounding_box(mesh_objects):
+        if not mesh_objects:
+            return None
+        all_min = mathutils.Vector((float("inf"), float("inf"), float("inf")))
+        all_max = mathutils.Vector((float("-inf"), float("-inf"), float("-inf")))
+        for mesh_obj in mesh_objects:
+            for corner in mesh_obj.bound_box:
+                world_corner = mesh_obj.matrix_world @ mathutils.Vector(corner)
+                all_min.x = min(all_min.x, world_corner.x)
+                all_min.y = min(all_min.y, world_corner.y)
+                all_min.z = min(all_min.z, world_corner.z)
+                all_max.x = max(all_max.x, world_corner.x)
+                all_max.y = max(all_max.y, world_corner.y)
+                all_max.z = max(all_max.z, world_corner.z)
+        return [[all_min.x, all_min.y, all_min.z], [all_max.x, all_max.y, all_max.z]]
+
+    @staticmethod
+    def _object_transform_result(obj):
+        return {
+            "location": [obj.location.x, obj.location.y, obj.location.z],
+            "rotation": [obj.rotation_euler.x, obj.rotation_euler.y, obj.rotation_euler.z],
+            "scale": [obj.scale.x, obj.scale.y, obj.scale.z],
+        }
+
+    def import_meshy_asset(self, task_id, task_type, name="MeshyAsset"):
+        task = self.get_meshy_task(task_id, task_type)
+        if "error" in task:
+            return {"succeed": False, **task}
+        if task.get("status") != "SUCCEEDED":
+            return {
+                "succeed": False,
+                "status": task.get("status"),
+                "task_error": task.get("task_error") or {},
+                "error": "Meshy task must reach SUCCEEDED before import",
+            }
+        glb_url = (task.get("model_urls") or {}).get("glb")
+        if not glb_url:
+            return {"succeed": False, "error": "Successful Meshy task has no GLB output"}
+
+        temp_path = None
+        imported_objects = []
+        logical_root = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, prefix=f"meshy_{task_id}_", suffix=".glb") as temp_file:
+                temp_path = temp_file.name
+                try:
+                    response = requests.get(glb_url, stream=True, timeout=MESHY_DOWNLOAD_TIMEOUT)
+                except requests.exceptions.Timeout:
+                    return {"succeed": False, "error": "Meshy GLB download timed out"}
+                except requests.exceptions.RequestException as exc:
+                    return {"succeed": False, "error": f"Meshy GLB download failed: {exc.__class__.__name__}"}
+                if not 200 <= response.status_code < 300:
+                    return {
+                        "succeed": False,
+                        "error": f"Meshy GLB download failed with HTTP {response.status_code}",
+                    }
+                for chunk in response.iter_content(chunk_size=8192):
+                    if chunk:
+                        temp_file.write(chunk)
+
+            existing_objects = set(bpy.data.objects)
+            bpy.ops.import_scene.gltf(filepath=temp_path)
+            bpy.context.view_layer.update()
+            imported_objects = list(set(bpy.data.objects) - existing_objects)
+            if not imported_objects:
+                return {"succeed": False, "error": "Blender imported no objects from the Meshy GLB"}
+
+            imported_set = set(imported_objects)
+            root_objects = [obj for obj in imported_objects if obj.parent not in imported_set]
+            asset_name = name or "MeshyAsset"
+            if len(root_objects) == 1:
+                logical_root = root_objects[0]
+                logical_root.name = asset_name
+            else:
+                logical_root = bpy.data.objects.new(asset_name, None)
+                bpy.context.collection.objects.link(logical_root)
+                for root_obj in root_objects:
+                    world_matrix = root_obj.matrix_world.copy()
+                    root_obj.parent = logical_root
+                    root_obj.matrix_world = world_matrix
+                imported_objects.append(logical_root)
+
+            mesh_objects = [obj for obj in imported_objects if obj.type == "MESH"]
+            if not mesh_objects:
+                return {"succeed": False, "error": "Meshy GLB did not contain any mesh objects"}
+
+            return {
+                "succeed": True,
+                "logical_root": logical_root.name,
+                "imported_objects": sorted(obj.name for obj in imported_objects),
+                "mesh_objects": sorted(obj.name for obj in mesh_objects),
+                "world_bounding_box": self._combined_mesh_world_bounding_box(mesh_objects),
+                **self._object_transform_result(logical_root),
+            }
+        except Exception as exc:
+            return {"succeed": False, "error": str(exc)}
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                with suppress(Exception):
+                    os.unlink(temp_path)
+    #endregion
+
     #region Sketchfab API
     def get_sketchfab_status(self):
         """Get the current status of Sketchfab integration"""
@@ -2450,6 +2949,12 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Persistent Hunyuan3D API URL",
         default=""
     )
+    meshy_api_key: bpy.props.StringProperty(
+        name="Meshy API Key",
+        subtype="PASSWORD",
+        description="Persistent Meshy API Key",
+        default=""
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -2484,6 +2989,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         cred_box.prop(self, "hunyuan3d_secret_id", text="Hunyuan3D SecretId")
         cred_box.prop(self, "hunyuan3d_secret_key", text="Hunyuan3D SecretKey")
         cred_box.prop(self, "hunyuan3d_api_url", text="Hunyuan3D API URL")
+        cred_box.prop(self, "meshy_api_key", text="Meshy API Key")
 
 # Blender UI Panel
 class BLENDERMCP_PT_Panel(bpy.types.Panel):
@@ -2536,6 +3042,13 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
                 layout.prop(scene, "blendermcp_hunyuan3d_num_inference_steps", text="Number of Inference Steps")
                 layout.prop(scene, "blendermcp_hunyuan3d_guidance_scale", text="Guidance Scale")
                 layout.prop(scene, "blendermcp_hunyuan3d_texture", text="Generate Texture")
+
+        layout.prop(scene, "blendermcp_use_meshy", text="Use Meshy image-to-3D generation")
+        if scene.blendermcp_use_meshy:
+            if prefs:
+                layout.prop(prefs, "meshy_api_key", text="API Key")
+            else:
+                layout.prop(scene, "blendermcp_meshy_api_key", text="API Key")
         
         if not scene.blendermcp_server_running:
             layout.operator("blendermcp.start_server", text="Connect to MCP server")
@@ -2732,6 +3245,19 @@ def register():
         description="Whether to generate texture for the 3D model",
         default=False,
     )
+
+    bpy.types.Scene.blendermcp_use_meshy = bpy.props.BoolProperty(
+        name="Use Meshy",
+        description="Enable Meshy single-image and multi-image 3D generation",
+        default=False,
+    )
+
+    bpy.types.Scene.blendermcp_meshy_api_key = bpy.props.StringProperty(
+        name="Meshy API Key",
+        subtype="PASSWORD",
+        description="API Key provided by Meshy",
+        default="",
+    )
     
     bpy.types.Scene.blendermcp_use_sketchfab = bpy.props.BoolProperty(
         name="Use Sketchfab",
@@ -2806,6 +3332,8 @@ def unregister():
     del bpy.types.Scene.blendermcp_hunyuan3d_num_inference_steps
     del bpy.types.Scene.blendermcp_hunyuan3d_guidance_scale
     del bpy.types.Scene.blendermcp_hunyuan3d_texture
+    del bpy.types.Scene.blendermcp_use_meshy
+    del bpy.types.Scene.blendermcp_meshy_api_key
 
     print("BlenderMCP addon unregistered")
 

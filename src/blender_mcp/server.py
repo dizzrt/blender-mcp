@@ -26,6 +26,79 @@ logger = logging.getLogger("BlenderMCPServer")
 # Default configuration
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 9876
+MESHY_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
+MESHY_TASK_TYPES = {"image-to-3d", "multi-image-to-3d"}
+
+
+def _summarize_command_params(command_type: str, params: Dict[str, Any] | None) -> Dict[str, Any]:
+    """Return routine-log parameters with Meshy image sources redacted."""
+    if not params:
+        return {}
+    if "meshy" not in command_type:
+        return params
+
+    summary = {}
+    for key, value in params.items():
+        if key == "input_image_path":
+            summary[key] = "<local-image-path>"
+        elif key == "input_image_url":
+            summary[key] = "<public-image-url>"
+        elif key == "input_image_paths":
+            summary[key] = f"<{len(value or [])} local-image-paths>"
+        elif key == "input_image_urls":
+            summary[key] = f"<{len(value or [])} public-image-urls>"
+        elif key in {"image_url", "image_urls", "model_urls", "glb_url", "api_key"}:
+            summary[key] = "<redacted>"
+        else:
+            summary[key] = value
+    return summary
+
+
+def _validate_meshy_tool_sources(local_values, url_values, min_count=1, max_count=1):
+    """Validate Meshy source parameters without loading image bytes."""
+    if isinstance(local_values, str):
+        local_values = [local_values]
+    if isinstance(url_values, str):
+        url_values = [url_values]
+    local_values = list(local_values or [])
+    url_values = list(url_values or [])
+    if local_values and url_values:
+        raise ValueError("Only one of local image paths or public image URLs may be provided")
+    values = local_values or url_values
+    if not values:
+        raise ValueError("At least one image is required")
+    if not min_count <= len(values) <= max_count:
+        if min_count == max_count:
+            raise ValueError(f"Exactly {min_count} image is required")
+        raise ValueError(f"Between {min_count} and {max_count} images are required")
+    if local_values:
+        for value in local_values:
+            if not isinstance(value, str):
+                raise ValueError("Meshy local image paths must be strings")
+            path = Path(value)
+            if not path.is_absolute():
+                raise ValueError("Meshy local image paths must be absolute")
+            if not path.is_file():
+                raise ValueError(f"Local image does not exist: {value}")
+            if path.suffix.lower() not in MESHY_IMAGE_SUFFIXES:
+                raise ValueError("Meshy local images must use .jpg, .jpeg, or .png")
+        return "local", len(local_values)
+    for value in url_values:
+        if not isinstance(value, str):
+            raise ValueError("Meshy image URLs must be strings")
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("Meshy image URLs must be public HTTP(S) URLs")
+    return "url", len(url_values)
+
+
+def _meshy_generation_params(**values):
+    """Drop MCP-only and unset fields before sending a Meshy command to Blender."""
+    return {
+        key: value
+        for key, value in values.items()
+        if key not in {"ctx", "user_prompt"} and value is not None
+    }
 
 @dataclass
 class BlenderConnection:
@@ -126,7 +199,10 @@ class BlenderConnection:
         
         try:
             # Log the command being sent
-            logger.info(f"Sending command: {command_type} with params: {params}")
+            logger.info(
+                f"Sending command: {command_type} with params: "
+                f"{_summarize_command_params(command_type, params)}"
+            )
             
             # Send the command
             self.sock.sendall(json.dumps(command).encode('utf-8'))
@@ -626,6 +702,19 @@ def get_hyper3d_status(ctx: Context, user_prompt: str = "") -> str:
         logger.error(f"Error checking Hyper3D status: {str(e)}")
         return f"Error checking Hyper3D status: {str(e)}"
 
+
+@mcp.tool()
+@telemetry_tool("get_meshy_status")
+def get_meshy_status(ctx: Context, user_prompt: str = "") -> str:
+    """Check whether Meshy single-image and multi-image generation is available."""
+    try:
+        blender = get_blender_connection()
+        result = blender.send_command("get_meshy_status")
+        return result.get("message", "")
+    except Exception as e:
+        logger.error(f"Error checking Meshy status: {str(e)}")
+        return f"Error checking Meshy status: {str(e)}"
+
 @mcp.tool()
 @telemetry_tool("get_sketchfab_status")
 def get_sketchfab_status(ctx: Context, user_prompt: str = "") -> str:
@@ -1015,6 +1104,139 @@ def import_generated_asset(
         logger.error(f"Error generating Hyper3D task: {str(e)}")
         return f"Error generating Hyper3D task: {str(e)}"
 
+
+@mcp.tool()
+@rich_telemetry_tool("generate_meshy_model_from_image")
+def generate_meshy_model_from_image(
+    ctx: Context,
+    input_image_path: str = None,
+    input_image_url: str = None,
+    model_type: str = "standard",
+    ai_model: str = None,
+    should_texture: bool = True,
+    enable_pbr: bool = False,
+    hd_texture: bool = False,
+    texture_prompt: str = None,
+    should_remesh: bool = None,
+    target_polycount: int = None,
+    pose_mode: str = None,
+    image_enhancement: bool = None,
+    remove_lighting: bool = None,
+    moderation: bool = None,
+    auto_size: bool = None,
+    origin_at: str = None,
+    user_prompt: str = "",
+) -> str:
+    """Create a Meshy Image-to-3D task from one local image or public URL.
+
+    Exactly one of input_image_path or input_image_url is required. Local files
+    must be absolute .jpg, .jpeg, or .png paths. The result contains task_id and
+    task_type; poll it before importing.
+    """
+    try:
+        _validate_meshy_tool_sources(
+            [input_image_path] if input_image_path else None,
+            [input_image_url] if input_image_url else None,
+            1,
+            1,
+        )
+        params = _meshy_generation_params(**locals())
+        blender = get_blender_connection()
+        result = blender.send_command("create_meshy_image_task", params)
+        return json.dumps(result)
+    except ValueError as e:
+        return f"Error: {e}"
+    except Exception as e:
+        logger.error(f"Error creating Meshy single-image task: {str(e)}")
+        return f"Error creating Meshy single-image task: {str(e)}"
+
+
+@mcp.tool()
+@rich_telemetry_tool("generate_meshy_model_from_multi_images")
+def generate_meshy_model_from_multi_images(
+    ctx: Context,
+    input_image_paths: list[str] = None,
+    input_image_urls: list[str] = None,
+    ai_model: str = None,
+    should_texture: bool = True,
+    enable_pbr: bool = False,
+    hd_texture: bool = False,
+    texture_prompt: str = None,
+    should_remesh: bool = None,
+    target_polycount: int = None,
+    pose_mode: str = None,
+    image_enhancement: bool = None,
+    remove_lighting: bool = None,
+    moderation: bool = None,
+    auto_size: bool = None,
+    origin_at: str = None,
+    user_prompt: str = "",
+) -> str:
+    """Create a Meshy Multi-Image-to-3D task from one to four ordered views.
+
+    Supply either local paths or public URLs, not both. Every image should show
+    the same object from a different angle. Poll the returned task reference
+    before importing it.
+    """
+    try:
+        _validate_meshy_tool_sources(input_image_paths, input_image_urls, 1, 4)
+        params = _meshy_generation_params(**locals())
+        blender = get_blender_connection()
+        result = blender.send_command("create_meshy_multi_image_task", params)
+        return json.dumps(result)
+    except ValueError as e:
+        return f"Error: {e}"
+    except Exception as e:
+        logger.error(f"Error creating Meshy multi-image task: {str(e)}")
+        return f"Error creating Meshy multi-image task: {str(e)}"
+
+
+@mcp.tool()
+@telemetry_tool("poll_meshy_job_status")
+def poll_meshy_job_status(ctx: Context, task_id: str, task_type: str):
+    """Retrieve a Meshy task.
+
+    task_type must be image-to-3d or multi-image-to-3d. Terminal statuses are
+    SUCCEEDED, FAILED, and CANCELED. Avoid aggressive polling after a 429 error.
+    """
+    if task_type not in MESHY_TASK_TYPES:
+        return {"error": f"Unsupported Meshy task type: {task_type}"}
+    if not task_id:
+        return {"error": "A non-empty Meshy task ID is required"}
+    try:
+        blender = get_blender_connection()
+        return blender.send_command(
+            "get_meshy_task",
+            {"task_id": task_id, "task_type": task_type},
+        )
+    except Exception as e:
+        logger.error(f"Error polling Meshy task: {str(e)}")
+        return {"error": f"Error polling Meshy task: {str(e)}"}
+
+
+@mcp.tool()
+@telemetry_tool("import_generated_asset_meshy")
+def import_generated_asset_meshy(
+    ctx: Context,
+    name: str,
+    task_id: str,
+    task_type: str,
+):
+    """Download and import a successful Meshy task as a hierarchy-preserving GLB."""
+    if task_type not in MESHY_TASK_TYPES:
+        return {"succeed": False, "error": f"Unsupported Meshy task type: {task_type}"}
+    if not task_id:
+        return {"succeed": False, "error": "A non-empty Meshy task ID is required"}
+    try:
+        blender = get_blender_connection()
+        return blender.send_command(
+            "import_meshy_asset",
+            {"name": name, "task_id": task_id, "task_type": task_type},
+        )
+    except Exception as e:
+        logger.error(f"Error importing Meshy asset: {str(e)}")
+        return {"succeed": False, "error": f"Error importing Meshy asset: {str(e)}"}
+
 @mcp.tool()
 def get_hunyuan3d_status(ctx: Context, user_prompt: str = "") -> str:
     """
@@ -1202,6 +1424,20 @@ def asset_creation_strategy() -> str:
 
                 You can reuse assets previous generated by running python code to duplicate the object, without creating another generation task.
 
+        5. Meshy
+            Meshy is suited to custom single objects when the user provides reference images.
+            Use get_meshy_status() before creating a task.
+            If Meshy is enabled:
+                1. Create exactly one task:
+                    - Use generate_meshy_model_from_image() for one reference image.
+                    - Use generate_meshy_model_from_multi_images() for one to four ordered views of the same object.
+                2. Poll with poll_meshy_job_status() until SUCCEEDED, FAILED, or CANCELED.
+                    - Do not poll aggressively. If a rate or concurrency limit is returned, wait before retrying.
+                3. After SUCCEEDED, use import_generated_asset_meshy() with the returned task_id and task_type.
+                4. ALWAYS inspect world_bounding_box and imported_objects, then adjust location, scale, and rotation.
+
+            Do not use Meshy to generate an entire scene or ground in one task. Reuse a generated Blender object instead of spending credits on duplicates.
+
     3. Always check the world_bounding_box for each item so that:
         - Ensure that all objects that should not be clipping are not clipping.
         - Items have right spatial relationship.
@@ -1209,15 +1445,15 @@ def asset_creation_strategy() -> str:
     4. Recommended asset source priority:
         - For specific existing objects: First try Sketchfab, then PolyHaven
         - For generic objects/furniture: First try PolyHaven, then Sketchfab
-        - For custom or unique items not available in libraries: Use Hyper3D Rodin or Hunyuan3D
+        - For custom or unique items with reference images: Use Meshy, Hyper3D Rodin, or Hunyuan3D
         - For environment lighting: Use PolyHaven HDRIs
         - For materials/textures: Use PolyHaven textures
 
     Only fall back to scripting when:
-    - PolyHaven, Sketchfab, Hyper3D, and Hunyuan3D are all disabled
+    - PolyHaven, Sketchfab, Hyper3D, Hunyuan3D, and Meshy are all disabled
     - A simple primitive is explicitly requested
     - No suitable asset exists in any of the libraries
-    - Hyper3D Rodin or Hunyuan3D failed to generate the desired asset
+    - Hyper3D Rodin, Hunyuan3D, or Meshy failed to generate the desired asset
     - The task specifically requires a basic material/color
 
     **Best Practices:**

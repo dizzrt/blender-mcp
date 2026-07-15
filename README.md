@@ -25,6 +25,7 @@ Give feedback, get inspired, and build on top of the MCP: [Discord](https://disc
 For the current version and changelog, see the [releases page](https://github.com/ahujasid/blender-mcp/releases).
 
 - Added Hunyuan3D support
+- Added Meshy single-image and multi-image 3D generation support
 - View screenshots for Blender viewport to better understand the scene
 - Search and download Sketchfab models
 - Support for Poly Haven assets through their API
@@ -263,6 +264,7 @@ Once the config file has been set on Claude, and the addon is running on Blender
 - Execute any Python code in Blender
 - Download the right models, assets and HDRIs through [Poly Haven](https://polyhaven.com/)
 - AI generated 3D models through [Hyper3D Rodin](https://hyper3d.ai/)
+- Image-driven 3D models through [Meshy](https://www.meshy.ai/)
 
 
 ### Example Commands
@@ -273,6 +275,8 @@ Here are some examples of what you can ask Claude to do:
 - "Create a beach vibe using HDRIs, textures, and models like rocks and vegetation from Poly Haven" [Demo](https://www.youtube.com/watch?v=I29rn92gkC4)
 - Give a reference image, and create a Blender scene out of it [Demo](https://www.youtube.com/watch?v=FDRb03XPiRo)
 - "Generate a 3D model of a garden gnome through Hyper3D"
+- "Use Meshy to generate a textured 3D model from this image"
+- "Use these front, side, and back images to generate one Meshy 3D model"
 - "Get information about the current scene, and make a threejs sketch from it" [Demo](https://www.youtube.com/watch?v=jxbNI5L7AH8)
 - "Make this car red and metallic" 
 - "Create a sphere and place it above the cube"
@@ -282,6 +286,25 @@ Here are some examples of what you can ask Claude to do:
 ## Hyper3D integration
 
 Hyper3D's free trial key allows you to generate a limited number of models per day. If the daily limit is reached, you can wait for the next day's reset or obtain your own key from hyper3d.ai and fal.ai.
+
+## Meshy integration
+
+BlenderMCP supports Meshy's official [Image-to-3D](https://docs.meshy.ai/en/api/image-to-3d) and [Multi-Image-to-3D](https://docs.meshy.ai/en/api/multi-image-to-3d) APIs. Enable **Use Meshy image-to-3D generation** in the BlenderMCP sidebar and configure a Meshy API key.
+
+Inputs can be either:
+
+- One absolute local `.jpg`, `.jpeg`, or `.png` path, or one public HTTP(S) image URL for single-image generation.
+- One to four ordered local image paths, or one to four ordered public HTTP(S) URLs for multi-image generation. The images should show the same object from different angles.
+
+Local images are converted to Data URIs inside the Blender add-on; image bytes are not sent through the local MCP socket. BlenderMCP requests GLB output and uses this workflow:
+
+1. Call `get_meshy_status`.
+2. Create a task with `generate_meshy_model_from_image` or `generate_meshy_model_from_multi_images`.
+3. Poll the returned `task_id` and `task_type` with `poll_meshy_job_status` until it reaches `SUCCEEDED`, `FAILED`, or `CANCELED`.
+4. After success, call `import_generated_asset_meshy` with the same task reference.
+5. Inspect the returned imported object names and combined `world_bounding_box`, then adjust placement and scale.
+
+Do not poll aggressively. HTTP 402 indicates insufficient Meshy credits; HTTP 429 indicates a request-rate or concurrent-task limit. Meshy API assets have a limited retention window, so import successful tasks promptly.
 
 ## Persistent API credentials
 
@@ -295,6 +318,7 @@ You can store these values there so they survive Blender restarts:
 - Hyper3D API Key
 - Hunyuan3D SecretId / SecretKey
 - Hunyuan3D API URL
+- Meshy API Key
 
 For headless setups or CI, credentials can also be injected by environment variables:
 
@@ -303,6 +327,7 @@ For headless setups or CI, credentials can also be injected by environment varia
 - `BLENDERMCP_HUNYUAN3D_SECRET_ID`
 - `BLENDERMCP_HUNYUAN3D_SECRET_KEY`
 - `BLENDERMCP_HUNYUAN3D_API_URL`
+- `BLENDERMCP_MESHY_API_KEY`
 
 ## Troubleshooting
 
