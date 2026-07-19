@@ -19,6 +19,7 @@ from datetime import datetime
 import hashlib, hmac, base64
 import os.path as osp
 from contextlib import redirect_stdout, suppress
+from urllib.parse import urlparse
 
 bl_info = {
     "name": "Blender MCP",
@@ -33,9 +34,66 @@ bl_info = {
 RODIN_FREE_TRIAL_KEY = "vibecoding"
 
 MESHY_API_BASE_URL = "https://api.meshy.ai"
+MESHY_RESOURCES = {
+    "image-to-3d": {
+        "collection_path": "/openapi/v1/image-to-3d",
+        "result_family": "model_urls",
+        "output_variants": {"default": ("model_urls", "glb")},
+    },
+    "multi-image-to-3d": {
+        "collection_path": "/openapi/v1/multi-image-to-3d",
+        "result_family": "model_urls",
+        "output_variants": {"default": ("model_urls", "glb")},
+    },
+    "remesh": {
+        "collection_path": "/openapi/v1/remesh",
+        "result_family": "model_urls",
+        "output_variants": {"default": ("model_urls", "glb")},
+    },
+    "resize": {
+        "collection_path": "/openapi/v1/resize",
+        "result_family": "model_urls",
+        "output_variants": {"default": ("model_urls", "glb")},
+    },
+    "uv-unwrap": {
+        "collection_path": "/openapi/v1/uv-unwrap",
+        "result_family": "model_urls",
+        "output_variants": {"default": ("model_urls", "glb")},
+    },
+    "retexture": {
+        "collection_path": "/openapi/v1/retexture",
+        "result_family": "model_urls",
+        "output_variants": {"default": ("model_urls", "glb")},
+    },
+    "rig": {
+        "collection_path": "/openapi/v1/rigging",
+        "result_family": "rigging",
+        "output_variants": {
+            "default": ("result", "rigged_character_glb_url"),
+            "walking": ("result", "basic_animations", "walking_glb_url"),
+            "walking-armature": (
+                "result",
+                "basic_animations",
+                "walking_armature_glb_url",
+            ),
+            "running": ("result", "basic_animations", "running_glb_url"),
+            "running-armature": (
+                "result",
+                "basic_animations",
+                "running_armature_glb_url",
+            ),
+        },
+    },
+    "animate": {
+        "collection_path": "/openapi/v1/animations",
+        "result_family": "animation",
+        "output_variants": {"default": ("result", "animation_glb_url")},
+    },
+}
+# Kept as a derived compatibility alias for existing callers and tests.
 MESHY_TASK_PATHS = {
-    "image-to-3d": "/openapi/v1/image-to-3d",
-    "multi-image-to-3d": "/openapi/v1/multi-image-to-3d",
+    task_type: resource["collection_path"]
+    for task_type, resource in MESHY_RESOURCES.items()
 }
 MESHY_IMAGE_MIME_TYPES = {
     ".jpg": "image/jpeg",
@@ -44,6 +102,88 @@ MESHY_IMAGE_MIME_TYPES = {
 }
 MESHY_REQUEST_TIMEOUT = (10, 120)
 MESHY_DOWNLOAD_TIMEOUT = (10, 180)
+MESHY_TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_meshy_task_id(task_id, field_name="input_task_id"):
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"{field_name} must be a non-empty Meshy task ID")
+    task_id = task_id.strip()
+    if MESHY_TASK_ID_PATTERN.fullmatch(task_id) is None:
+        raise ValueError(f"{field_name} contains unsupported characters")
+    return task_id
+
+
+def _validate_meshy_public_url(url, field_name, suffixes=None):
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{field_name} must be a non-empty public HTTP(S) URL")
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{field_name} must be a public HTTP(S) URL")
+    if suffixes and osp.splitext(parsed.path)[1].lower() not in suffixes:
+        expected = ", ".join(sorted(suffixes))
+        raise ValueError(f"{field_name} must use one of: {expected}")
+    return url.strip()
+
+
+def _validate_meshy_local_file(path, field_name, suffixes):
+    if not isinstance(path, str) or not osp.isabs(path):
+        raise ValueError(f"{field_name} must be an absolute local path")
+    if not osp.isfile(path):
+        raise ValueError(f"{field_name} does not exist")
+    suffix = osp.splitext(path)[1].lower()
+    if suffix not in suffixes:
+        expected = ", ".join(sorted(suffixes))
+        raise ValueError(f"{field_name} must use one of: {expected}")
+    return path
+
+
+def _validate_meshy_model_source(
+    input_task_id=None,
+    input_model_path=None,
+    input_model_url=None,
+):
+    """Validate exactly one task reference, absolute local GLB, or public GLB URL."""
+    supplied = [
+        input_task_id is not None and input_task_id != "",
+        input_model_path is not None and input_model_path != "",
+        input_model_url is not None and input_model_url != "",
+    ]
+    if sum(supplied) != 1:
+        raise ValueError(
+            "Exactly one of input_task_id, input_model_path, or input_model_url is required"
+        )
+    if supplied[0]:
+        return "task", _validate_meshy_task_id(input_task_id)
+    if supplied[1]:
+        return "local", _validate_meshy_local_file(
+            input_model_path, "input_model_path", {".glb"}
+        )
+    return "url", _validate_meshy_public_url(
+        input_model_url, "input_model_url", {".glb"}
+    )
+
+
+def _meshy_local_model_to_data_uri(path):
+    path = _validate_meshy_local_file(path, "input_model_path", {".glb"})
+    with open(path, "rb") as model_file:
+        encoded = base64.b64encode(model_file.read()).decode("ascii")
+    return f"data:application/octet-stream;base64,{encoded}"
+
+
+def _meshy_model_source_payload(
+    input_task_id=None,
+    input_model_path=None,
+    input_model_url=None,
+):
+    source_kind, value = _validate_meshy_model_source(
+        input_task_id, input_model_path, input_model_url
+    )
+    if source_kind == "task":
+        return source_kind, {"input_task_id": value}
+    if source_kind == "local":
+        return source_kind, {"model_url": _meshy_local_model_to_data_uri(value)}
+    return source_kind, {"model_url": value}
 
 
 def _validate_meshy_image_sources(local_paths=None, image_urls=None, min_count=1, max_count=1):
@@ -113,8 +253,8 @@ def _build_meshy_generation_options(
     origin_at=None,
 ):
     """Build a validated Meshy payload fragment for Blender-oriented GLB output."""
-    if task_type not in MESHY_TASK_PATHS:
-        raise ValueError(f"Unsupported Meshy task type: {task_type}")
+    if task_type not in {"image-to-3d", "multi-image-to-3d"}:
+        raise ValueError(f"Unsupported Meshy image-generation task type: {task_type}")
 
     if task_type == "image-to-3d":
         model_type = model_type or "standard"
@@ -190,17 +330,155 @@ def _build_meshy_generation_options(
     return options
 
 
+def _build_meshy_remesh_options(
+    topology="triangle",
+    target_polycount=None,
+    decimation_mode=None,
+):
+    if topology not in {"quad", "triangle"}:
+        raise ValueError("topology must be 'quad' or 'triangle'")
+    if target_polycount is not None and decimation_mode is not None:
+        raise ValueError("target_polycount and decimation_mode are mutually exclusive")
+    if target_polycount is not None:
+        if isinstance(target_polycount, bool) or not isinstance(target_polycount, int):
+            raise ValueError("target_polycount must be an integer")
+        if not 100 <= target_polycount <= 300000:
+            raise ValueError("target_polycount must be between 100 and 300000")
+    if decimation_mode is not None:
+        if isinstance(decimation_mode, bool) or not isinstance(decimation_mode, int):
+            raise ValueError("decimation_mode must be an integer from 1 through 4")
+        if decimation_mode not in {1, 2, 3, 4}:
+            raise ValueError("decimation_mode must be from 1 through 4")
+    options = {"target_formats": ["glb"], "topology": topology}
+    if target_polycount is not None:
+        options["target_polycount"] = target_polycount
+    if decimation_mode is not None:
+        options["decimation_mode"] = decimation_mode
+    return options
+
+
+def _build_meshy_resize_options(
+    resize_height=None,
+    resize_longest_side=None,
+    auto_size=False,
+    origin_at=None,
+):
+    modes = [resize_height is not None, resize_longest_side is not None, auto_size is True]
+    if sum(modes) != 1:
+        raise ValueError(
+            "Exactly one of resize_height, resize_longest_side, or auto_size=true is required"
+        )
+    for field_name, value in (
+        ("resize_height", resize_height),
+        ("resize_longest_side", resize_longest_side),
+    ):
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(f"{field_name} must be a positive number in meters")
+    if origin_at not in {None, "bottom", "center"}:
+        raise ValueError("origin_at must be 'bottom' or 'center'")
+    options = {}
+    if resize_height is not None:
+        options["resize_height"] = resize_height
+    elif resize_longest_side is not None:
+        options["resize_longest_side"] = resize_longest_side
+    else:
+        options["auto_size"] = True
+    if origin_at is not None:
+        options["origin_at"] = origin_at
+    return options
+
+
+def _build_meshy_retexture_options(
+    ai_model="latest",
+    enable_original_uv=False,
+    enable_pbr=False,
+    hd_texture=False,
+    remove_lighting=None,
+):
+    ai_model = ai_model or "latest"
+    if ai_model not in {"latest", "meshy-5", "meshy-6"}:
+        raise ValueError("ai_model must be 'latest', 'meshy-5', or 'meshy-6'")
+    if ai_model == "meshy-5" and hd_texture:
+        raise ValueError("hd_texture requires ai_model 'meshy-6' or 'latest'")
+    if ai_model == "meshy-5" and remove_lighting is not None:
+        raise ValueError("remove_lighting requires ai_model 'meshy-6' or 'latest'")
+    for field_name, value in (
+        ("enable_original_uv", enable_original_uv),
+        ("enable_pbr", enable_pbr),
+        ("hd_texture", hd_texture),
+    ):
+        if not isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a boolean")
+    if remove_lighting is not None and not isinstance(remove_lighting, bool):
+        raise ValueError("remove_lighting must be a boolean when provided")
+    options = {
+        "ai_model": ai_model,
+        "enable_original_uv": bool(enable_original_uv),
+        "enable_pbr": bool(enable_pbr),
+        "hd_texture": bool(hd_texture),
+        "target_formats": ["glb"],
+    }
+    if remove_lighting is not None:
+        options["remove_lighting"] = bool(remove_lighting)
+    return options
+
+
 def _normalize_meshy_task(task, fallback_task_id, task_type):
     """Return the stable subset of a Meshy task used by MCP callers."""
-    return {
+    resource = MESHY_RESOURCES[task_type]
+    normalized = {
         "task_id": task.get("id", fallback_task_id),
         "task_type": task.get("type", task_type),
         "status": task.get("status", "UNKNOWN"),
         "progress": task.get("progress", 0),
         "preceding_tasks": task.get("preceding_tasks", 0),
         "task_error": task.get("task_error") or {},
-        "model_urls": task.get("model_urls") or {},
+        "consumed_credits": task.get("consumed_credits"),
+        "result_family": resource["result_family"],
     }
+    if resource["result_family"] == "model_urls":
+        normalized["model_urls"] = task.get("model_urls") or {}
+    else:
+        # Preserve only the documented specialized result object. Poll callers
+        # can inspect it and import can resolve a fresh signed GLB from it.
+        normalized["result"] = task.get("result") or {}
+    normalized["available_output_variants"] = [
+        variant
+        for variant in resource["output_variants"]
+        if _get_nested_meshy_value(normalized, resource["output_variants"][variant])
+    ]
+    return normalized
+
+
+def _get_nested_meshy_value(value, path):
+    current = value
+    for key in path:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _resolve_meshy_glb(task, task_type, output_variant=None):
+    resource = MESHY_RESOURCES.get(task_type)
+    if not resource:
+        raise ValueError(f"Unsupported Meshy task type: {task_type}")
+    variant = output_variant or "default"
+    output_path = resource["output_variants"].get(variant)
+    if output_path is None:
+        supported = ", ".join(resource["output_variants"])
+        raise ValueError(
+            f"Unsupported output_variant '{variant}' for {task_type}; use one of: {supported}"
+        )
+    glb_url = _get_nested_meshy_value(task, output_path)
+    if not isinstance(glb_url, str) or not glb_url:
+        provider_field = ".".join(output_path)
+        raise ValueError(
+            f"Successful Meshy {task_type} task has no GLB output: missing "
+            f"'{provider_field}' for variant '{variant}'"
+        )
+    return glb_url, variant
 
 # Add User-Agent as required by Poly Haven API
 REQ_HEADERS = requests.utils.default_headers()
@@ -505,6 +783,12 @@ class BlenderMCPServer:
             meshy_handlers = {
                 "create_meshy_image_task": self.create_meshy_image_task,
                 "create_meshy_multi_image_task": self.create_meshy_multi_image_task,
+                "create_meshy_remesh_task": self.create_meshy_remesh_task,
+                "create_meshy_resize_task": self.create_meshy_resize_task,
+                "create_meshy_uv_unwrap_task": self.create_meshy_uv_unwrap_task,
+                "create_meshy_retexture_task": self.create_meshy_retexture_task,
+                "create_meshy_rigging_task": self.create_meshy_rigging_task,
+                "create_meshy_animation_task": self.create_meshy_animation_task,
                 "get_meshy_task": self.get_meshy_task,
                 "import_meshy_asset": self.import_meshy_asset,
             }
@@ -1759,7 +2043,7 @@ class BlenderMCPServer:
         if not enabled:
             return {
                 "enabled": False,
-                "message": "Meshy integration is disabled. Enable 'Use Meshy image-to-3D generation' in the BlenderMCP sidebar and reconnect the MCP client.",
+                "message": "Meshy integration is disabled. Enable 'Use Meshy generation and model pipeline' in the BlenderMCP sidebar and reconnect the MCP client.",
             }
         if not self._get_meshy_api_key():
             return {
@@ -1768,16 +2052,50 @@ class BlenderMCPServer:
             }
         return {
             "enabled": True,
-            "message": "Meshy integration is enabled and ready for single-image and multi-image 3D generation.",
+            "message": "Meshy integration is enabled for image generation, model processing, Rigging, and Animation. Individual endpoints remain subject to account access, credits, and input constraints.",
         }
 
     @staticmethod
-    def _meshy_http_error(status_code, provider_message=""):
-        provider_message = provider_message.strip() if isinstance(provider_message, str) else ""
+    def _safe_meshy_provider_detail(provider_message):
+        if not isinstance(provider_message, str):
+            return ""
+        detail = " ".join(provider_message.split())[:500]
+        detail = re.sub(r"data:[^\s]+", "<data-uri-redacted>", detail, flags=re.IGNORECASE)
+        detail = re.sub(r"https?://[^\s]+", "<url-redacted>", detail, flags=re.IGNORECASE)
+        detail = re.sub(
+            r"(?i)(api[_ -]?key|authorization|bearer)\s*[:=]?\s*[^\s,;]+",
+            r"\1 <redacted>",
+            detail,
+        )
+        return detail
+
+    @classmethod
+    def _meshy_http_error(cls, status_code, provider_message="", operation=None):
+        provider_message = cls._safe_meshy_provider_detail(provider_message)
         if status_code == 401:
             message = "Meshy authentication failed. Check the configured API key."
         elif status_code == 402:
             message = "Meshy account has insufficient credits for this request."
+        elif status_code == 400 and operation == "uv-unwrap":
+            message = (
+                "Meshy UV Unwrap rejected the source. It must be a successful GLB with at "
+                "most 40,000 faces; run Remesh below that limit before retrying."
+            )
+        elif status_code == 404 and operation == "uv-unwrap":
+            message = (
+                "Meshy UV Unwrap is unavailable for this account or the source task was not "
+                "found. Confirm account rollout access and the upstream task reference."
+            )
+        elif status_code == 404:
+            message = (
+                "Meshy could not find the requested endpoint or upstream task. Confirm the "
+                "task ID, task type, and that the capability is enabled for this account."
+            )
+        elif status_code == 422 and operation == "rig":
+            message = (
+                "Meshy Rigging could not estimate a valid humanoid pose. Use a textured "
+                "standard biped with clear limbs, at most 300,000 faces, facing +Z for direct GLB input."
+            )
         elif status_code == 429:
             message = "Meshy rate or concurrent-task limit reached. Retry after existing work completes."
         elif status_code >= 500:
@@ -1788,7 +2106,7 @@ class BlenderMCPServer:
             message = f"{message} Provider message: {provider_message}"
         return {"error": message, "http_status": status_code}
 
-    def _meshy_request(self, method, path, json_body=None):
+    def _meshy_request(self, method, path, json_body=None, operation=None):
         api_key = self._get_meshy_api_key()
         if not api_key:
             return {"error": "Meshy API key is not configured"}
@@ -1816,8 +2134,14 @@ class BlenderMCPServer:
             data = {}
 
         if not 200 <= response.status_code < 300:
-            provider_message = data.get("message", "") if isinstance(data, dict) else ""
-            return self._meshy_http_error(response.status_code, provider_message)
+            provider_message = ""
+            if isinstance(data, dict):
+                provider_message = data.get("message") or data.get("detail") or ""
+                if not provider_message and isinstance(data.get("error"), dict):
+                    provider_message = data["error"].get("message", "")
+            return self._meshy_http_error(
+                response.status_code, provider_message, operation=operation
+            )
         if not isinstance(data, dict):
             return {"error": "Meshy returned an unexpected response shape"}
         return data
@@ -1946,16 +2270,242 @@ class BlenderMCPServer:
             return {"error": "Meshy task creation response did not contain a task ID"}
         return {"task_id": task_id, "task_type": "multi-image-to-3d"}
 
+    def _create_meshy_task(self, task_type, payload):
+        resource = MESHY_RESOURCES[task_type]
+        result = self._meshy_request(
+            "POST",
+            resource["collection_path"],
+            payload,
+            operation=task_type,
+        )
+        if "error" in result:
+            return result
+        task_id = result.get("result")
+        if not isinstance(task_id, str) or not task_id:
+            return {
+                "error": f"Meshy {task_type} creation response did not contain a task ID"
+            }
+        return {"task_id": task_id, "task_type": task_type}
+
+    def create_meshy_remesh_task(
+        self,
+        input_task_id=None,
+        input_model_path=None,
+        input_model_url=None,
+        topology="triangle",
+        target_polycount=None,
+        decimation_mode=None,
+    ):
+        try:
+            _, source = _meshy_model_source_payload(
+                input_task_id, input_model_path, input_model_url
+            )
+            payload = {
+                **source,
+                **_build_meshy_remesh_options(
+                    topology=topology,
+                    target_polycount=target_polycount,
+                    decimation_mode=decimation_mode,
+                ),
+            }
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+        return self._create_meshy_task("remesh", payload)
+
+    def create_meshy_resize_task(
+        self,
+        input_task_id=None,
+        input_model_path=None,
+        input_model_url=None,
+        resize_height=None,
+        resize_longest_side=None,
+        auto_size=False,
+        origin_at=None,
+    ):
+        try:
+            _, source = _meshy_model_source_payload(
+                input_task_id, input_model_path, input_model_url
+            )
+            payload = {
+                **source,
+                **_build_meshy_resize_options(
+                    resize_height=resize_height,
+                    resize_longest_side=resize_longest_side,
+                    auto_size=auto_size,
+                    origin_at=origin_at,
+                ),
+            }
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+        return self._create_meshy_task("resize", payload)
+
+    def create_meshy_uv_unwrap_task(
+        self,
+        input_task_id=None,
+        input_model_path=None,
+        input_model_url=None,
+    ):
+        try:
+            _, payload = _meshy_model_source_payload(
+                input_task_id, input_model_path, input_model_url
+            )
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+        return self._create_meshy_task("uv-unwrap", payload)
+
+    @staticmethod
+    def _prepare_meshy_style_source(
+        text_style_prompt=None,
+        style_image_path=None,
+        style_image_url=None,
+    ):
+        supplied = [bool(text_style_prompt), bool(style_image_path), bool(style_image_url)]
+        if sum(supplied) != 1:
+            raise ValueError(
+                "Exactly one of text_style_prompt, style_image_path, or style_image_url is required"
+            )
+        if text_style_prompt:
+            if not isinstance(text_style_prompt, str) or not text_style_prompt.strip():
+                raise ValueError("text_style_prompt must be non-empty")
+            if len(text_style_prompt) > 600:
+                raise ValueError("text_style_prompt must be 600 characters or fewer")
+            return {"text_style_prompt": text_style_prompt.strip()}
+        if style_image_path:
+            _validate_meshy_local_file(
+                style_image_path, "style_image_path", set(MESHY_IMAGE_MIME_TYPES)
+            )
+            return {"image_style_url": _meshy_local_image_to_data_uri(style_image_path)}
+        return {
+            "image_style_url": _validate_meshy_public_url(
+                style_image_url,
+                "style_image_url",
+                set(MESHY_IMAGE_MIME_TYPES),
+            )
+        }
+
+    def create_meshy_retexture_task(
+        self,
+        input_task_id=None,
+        input_model_path=None,
+        input_model_url=None,
+        uv_task_id=None,
+        text_style_prompt=None,
+        style_image_path=None,
+        style_image_url=None,
+        ai_model="latest",
+        enable_original_uv=None,
+        enable_pbr=False,
+        hd_texture=False,
+        remove_lighting=None,
+    ):
+        try:
+            if uv_task_id:
+                if any((input_task_id, input_model_path, input_model_url)):
+                    raise ValueError(
+                        "uv_task_id cannot be combined with another model source"
+                    )
+                uv_task_id = _validate_meshy_task_id(uv_task_id, "uv_task_id")
+                uv_task = self.get_meshy_task(uv_task_id, "uv-unwrap")
+                if "error" in uv_task:
+                    return uv_task
+                if uv_task.get("status") != "SUCCEEDED":
+                    return {
+                        "error": "UV Unwrap task must reach SUCCEEDED before Retexture",
+                        "status": uv_task.get("status"),
+                        "task_error": uv_task.get("task_error") or {},
+                    }
+                glb_url, _ = _resolve_meshy_glb(uv_task, "uv-unwrap")
+                source = {"model_url": glb_url}
+                if enable_original_uv is None:
+                    enable_original_uv = True
+            else:
+                _, source = _meshy_model_source_payload(
+                    input_task_id, input_model_path, input_model_url
+                )
+                if enable_original_uv is None:
+                    enable_original_uv = False
+            payload = {
+                **source,
+                **self._prepare_meshy_style_source(
+                    text_style_prompt, style_image_path, style_image_url
+                ),
+                **_build_meshy_retexture_options(
+                    ai_model=ai_model,
+                    enable_original_uv=enable_original_uv,
+                    enable_pbr=enable_pbr,
+                    hd_texture=hd_texture,
+                    remove_lighting=remove_lighting,
+                ),
+            }
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+        return self._create_meshy_task("retexture", payload)
+
+    def create_meshy_rigging_task(
+        self,
+        input_task_id=None,
+        input_model_path=None,
+        input_model_url=None,
+        height_meters=None,
+        texture_image_path=None,
+        texture_image_url=None,
+    ):
+        try:
+            _, source = _meshy_model_source_payload(
+                input_task_id, input_model_path, input_model_url
+            )
+            payload = dict(source)
+            if height_meters is not None:
+                if (
+                    isinstance(height_meters, bool)
+                    or not isinstance(height_meters, (int, float))
+                    or height_meters <= 0
+                ):
+                    raise ValueError("height_meters must be a positive number")
+                payload["height_meters"] = height_meters
+            if texture_image_path and texture_image_url:
+                raise ValueError(
+                    "Only one of texture_image_path or texture_image_url may be provided"
+                )
+            if texture_image_path:
+                _validate_meshy_local_file(
+                    texture_image_path, "texture_image_path", {".png"}
+                )
+                payload["texture_image_url"] = _meshy_local_image_to_data_uri(
+                    texture_image_path
+                )
+            elif texture_image_url:
+                payload["texture_image_url"] = _validate_meshy_public_url(
+                    texture_image_url, "texture_image_url", {".png"}
+                )
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+        return self._create_meshy_task("rig", payload)
+
+    def create_meshy_animation_task(self, rig_task_id, action_id):
+        try:
+            rig_task_id = _validate_meshy_task_id(rig_task_id, "rig_task_id")
+            if isinstance(action_id, bool) or not isinstance(action_id, int) or action_id < 0:
+                raise ValueError("action_id must be a non-negative integer")
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return self._create_meshy_task(
+            "animate", {"rig_task_id": rig_task_id, "action_id": action_id}
+        )
+
     def get_meshy_task(self, task_id, task_type):
-        if not isinstance(task_id, str) or not task_id.strip():
-            return {"error": "A non-empty Meshy task ID is required"}
-        task_id = task_id.strip()
-        if re.fullmatch(r"[A-Za-z0-9_-]+", task_id) is None:
-            return {"error": "Meshy task ID contains unsupported characters"}
-        task_path = MESHY_TASK_PATHS.get(task_type)
-        if not task_path:
+        try:
+            task_id = _validate_meshy_task_id(task_id, "task_id")
+        except ValueError as exc:
+            return {"error": str(exc)}
+        resource = MESHY_RESOURCES.get(task_type)
+        if not resource:
             return {"error": f"Unsupported Meshy task type: {task_type}"}
-        result = self._meshy_request("GET", f"{task_path}/{task_id}")
+        result = self._meshy_request(
+            "GET",
+            f"{resource['collection_path']}/{task_id}",
+            operation=task_type,
+        )
         if "error" in result:
             return result
         return _normalize_meshy_task(result, task_id, task_type)
@@ -1985,7 +2535,13 @@ class BlenderMCPServer:
             "scale": [obj.scale.x, obj.scale.y, obj.scale.z],
         }
 
-    def import_meshy_asset(self, task_id, task_type, name="MeshyAsset"):
+    def import_meshy_asset(
+        self,
+        task_id,
+        task_type,
+        name="MeshyAsset",
+        output_variant=None,
+    ):
         task = self.get_meshy_task(task_id, task_type)
         if "error" in task:
             return {"succeed": False, **task}
@@ -1996,9 +2552,12 @@ class BlenderMCPServer:
                 "task_error": task.get("task_error") or {},
                 "error": "Meshy task must reach SUCCEEDED before import",
             }
-        glb_url = (task.get("model_urls") or {}).get("glb")
-        if not glb_url:
-            return {"succeed": False, "error": "Successful Meshy task has no GLB output"}
+        try:
+            glb_url, resolved_variant = _resolve_meshy_glb(
+                task, task_type, output_variant
+            )
+        except ValueError as exc:
+            return {"succeed": False, "error": str(exc)}
 
         temp_path = None
         imported_objects = []
@@ -2022,9 +2581,13 @@ class BlenderMCPServer:
                         temp_file.write(chunk)
 
             existing_objects = set(bpy.data.objects)
+            existing_actions = set(getattr(bpy.data, "actions", ()))
             bpy.ops.import_scene.gltf(filepath=temp_path)
             bpy.context.view_layer.update()
             imported_objects = list(set(bpy.data.objects) - existing_objects)
+            imported_actions = list(
+                set(getattr(bpy.data, "actions", ())) - existing_actions
+            )
             if not imported_objects:
                 return {"succeed": False, "error": "Blender imported no objects from the Meshy GLB"}
 
@@ -2044,17 +2607,102 @@ class BlenderMCPServer:
                 imported_objects.append(logical_root)
 
             mesh_objects = [obj for obj in imported_objects if obj.type == "MESH"]
-            if not mesh_objects:
+            armature_only_variant = resolved_variant.endswith("-armature")
+            if not mesh_objects and not armature_only_variant:
                 return {"succeed": False, "error": "Meshy GLB did not contain any mesh objects"}
 
-            return {
-                "succeed": True,
+            armature_objects = [
+                obj for obj in imported_objects if obj.type == "ARMATURE"
+            ]
+            armature_set = set(armature_objects)
+            skinned_mesh_objects = []
+            for mesh_obj in mesh_objects:
+                parent_is_armature = getattr(mesh_obj, "parent", None) in armature_set
+                has_armature_modifier = any(
+                    getattr(modifier, "type", None) == "ARMATURE"
+                    and getattr(modifier, "object", None) in armature_set
+                    for modifier in getattr(mesh_obj, "modifiers", ())
+                )
+                if parent_is_armature or has_armature_modifier:
+                    skinned_mesh_objects.append(mesh_obj)
+
+            action_armatures = {action: [] for action in imported_actions}
+            for armature_obj in armature_objects:
+                action_owners = [armature_obj, getattr(armature_obj, "data", None)]
+                assigned_actions = set()
+                for owner in action_owners:
+                    animation_data = getattr(owner, "animation_data", None)
+                    if animation_data is None:
+                        continue
+                    assigned_action = getattr(animation_data, "action", None)
+                    if assigned_action is not None:
+                        assigned_actions.add(assigned_action)
+                    for track in getattr(animation_data, "nla_tracks", ()):
+                        for strip in getattr(track, "strips", ()):
+                            strip_action = getattr(strip, "action", None)
+                            if strip_action is not None:
+                                assigned_actions.add(strip_action)
+                for action in assigned_actions:
+                    if action in action_armatures:
+                        action_armatures[action].append(armature_obj.name)
+
+            action_details = []
+            for action in imported_actions:
+                frame_range = getattr(action, "frame_range", None)
+                action_details.append(
+                    {
+                        "name": action.name,
+                        "frame_range": list(frame_range) if frame_range is not None else None,
+                        "affected_armatures": sorted(action_armatures[action]),
+                    }
+                )
+            action_details.sort(key=lambda action: action["name"])
+
+            render = getattr(bpy.context.scene, "render", None)
+            fps = getattr(render, "fps", None)
+            fps_base = getattr(render, "fps_base", 1.0) or 1.0
+            scene_fps = (fps / fps_base) if fps is not None else None
+
+            missing_verification = []
+            if task_type in {"rig", "animate"} and not armature_objects:
+                missing_verification.append("armature")
+            if (
+                task_type in {"rig", "animate"}
+                and not armature_only_variant
+                and not skinned_mesh_objects
+            ):
+                missing_verification.append("skinned mesh relationship")
+            if task_type == "animate" and not any(action_armatures.values()):
+                missing_verification.append("Blender Action associated with an imported armature")
+
+            result = {
+                "succeed": not missing_verification,
                 "logical_root": logical_root.name,
                 "imported_objects": sorted(obj.name for obj in imported_objects),
                 "mesh_objects": sorted(obj.name for obj in mesh_objects),
+                "armature_objects": sorted(obj.name for obj in armature_objects),
+                "skinned_mesh_objects": sorted(
+                    obj.name for obj in skinned_mesh_objects
+                ),
+                "actions": action_details,
+                "scene_fps": scene_fps,
+                "output_variant": resolved_variant,
                 "world_bounding_box": self._combined_mesh_world_bounding_box(mesh_objects),
                 **self._object_transform_result(logical_root),
             }
+            if task_type == "uv-unwrap":
+                result["material_note"] = (
+                    "Meshy UV Unwrap intentionally returns a UV white model with a placeholder material."
+                )
+            if missing_verification:
+                result["verification_failed"] = True
+                result["error"] = (
+                    "Imported Meshy asset failed verification: missing "
+                    + ", ".join(missing_verification)
+                )
+            else:
+                result["verification_failed"] = False
+            return result
         except Exception as exc:
             return {"succeed": False, "error": str(exc)}
         finally:
@@ -3043,7 +3691,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
                 layout.prop(scene, "blendermcp_hunyuan3d_guidance_scale", text="Guidance Scale")
                 layout.prop(scene, "blendermcp_hunyuan3d_texture", text="Generate Texture")
 
-        layout.prop(scene, "blendermcp_use_meshy", text="Use Meshy image-to-3D generation")
+        layout.prop(scene, "blendermcp_use_meshy", text="Use Meshy generation and model pipeline")
         if scene.blendermcp_use_meshy:
             if prefs:
                 layout.prop(prefs, "meshy_api_key", text="API Key")
@@ -3248,7 +3896,7 @@ def register():
 
     bpy.types.Scene.blendermcp_use_meshy = bpy.props.BoolProperty(
         name="Use Meshy",
-        description="Enable Meshy single-image and multi-image 3D generation",
+        description="Enable Meshy image generation, model processing, Rigging, and Animation",
         default=False,
     )
 

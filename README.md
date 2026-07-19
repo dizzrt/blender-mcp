@@ -289,22 +289,73 @@ Hyper3D's free trial key allows you to generate a limited number of models per d
 
 ## Meshy integration
 
-BlenderMCP supports Meshy's official [Image-to-3D](https://docs.meshy.ai/en/api/image-to-3d) and [Multi-Image-to-3D](https://docs.meshy.ai/en/api/multi-image-to-3d) APIs. Enable **Use Meshy image-to-3D generation** in the BlenderMCP sidebar and configure a Meshy API key.
+BlenderMCP supports Meshy's image generation, [Remesh](https://docs.meshy.ai/en/api/remesh), [Resize](https://docs.meshy.ai/en/api/resize), [UV Unwrap](https://docs.meshy.ai/en/api/uv-unwrap), [Retexture](https://docs.meshy.ai/en/api/retexture), [Rigging](https://docs.meshy.ai/en/api/rigging), and [Animation](https://docs.meshy.ai/en/api/animation) APIs. Enable **Use Meshy generation and model pipeline** in the BlenderMCP sidebar and configure a Meshy API key. A configured provider does not guarantee account access to every endpoint.
 
-Inputs can be either:
+All Blender-facing model inputs and outputs in this integration are GLB. A model-processing or Rigging task accepts exactly one of:
 
-- One absolute local `.jpg`, `.jpeg`, or `.png` path, or one public HTTP(S) image URL for single-image generation.
-- One to four ordered local image paths, or one to four ordered public HTTP(S) URLs for multi-image generation. The images should show the same object from different angles.
+- `input_task_id`: a compatible successful Meshy task; this is preferred for chaining.
+- `input_model_path`: an existing absolute local `.glb` path.
+- `input_model_url`: a public HTTP(S) `.glb` URL.
 
-Local images are converted to Data URIs inside the Blender add-on; image bytes are not sent through the local MCP socket. BlenderMCP requests GLB output and uses this workflow:
+Local GLB files and local style/texture images are converted to MIME-correct Data URIs only inside the Blender add-on. The MCP socket carries paths and options, never model/image bytes or Data URIs. Routine logs and telemetry omit full paths, source URLs, prompts, signed result URLs, credentials, and raw data.
 
-1. Call `get_meshy_status`.
-2. Create a task with `generate_meshy_model_from_image` or `generate_meshy_model_from_multi_images`.
-3. Poll the returned `task_id` and `task_type` with `poll_meshy_job_status` until it reaches `SUCCEEDED`, `FAILED`, or `CANCELED`.
-4. After success, call `import_generated_asset_meshy` with the same task reference.
-5. Inspect the returned imported object names and combined `world_bounding_box`, then adjust placement and scale.
+### Meshy tools
 
-Do not poll aggressively. HTTP 402 indicates insufficient Meshy credits; HTTP 429 indicates a request-rate or concurrent-task limit. Meshy API assets have a limited retention window, so import successful tasks promptly.
+- `get_meshy_status`: check provider configuration.
+- `generate_meshy_model_from_image`: create Image-to-3D from one local/public JPG or PNG.
+- `generate_meshy_model_from_multi_images`: create Multi-Image-to-3D from one to four ordered local paths or public URLs showing the same object.
+- `create_meshy_remesh_task`: create GLB-only Remesh with `quad`/`triangle`, target polygon count `100..300000`, or adaptive `decimation_mode` `1..4`. Target count and adaptive mode cannot be combined.
+- `create_meshy_resize_task`: require exactly one positive `resize_height`, positive `resize_longest_side`, or `auto_size=true`; `origin_at` is `bottom` or `center`. Values are meters.
+- `create_meshy_uv_unwrap_task`: create a clean non-overlapping UV layout. The input ceiling is 40,000 faces and the result is intentionally a triangle-based, untextured "UV white model" with a placeholder material. This endpoint may be account-gated.
+- `create_meshy_retexture_task`: require one text style (maximum 600 characters) or local/public JPG/PNG style image. It exposes `ai_model`, original-UV reuse, PBR, HD texture, and lighting removal. HD and lighting controls require Meshy 6 or `latest`.
+- `create_meshy_rigging_task`: rig a textured standard biped. Direct GLBs must face +Z, input task models must remain at or below 300,000 faces, and an optional base-color texture must be PNG.
+- `search_meshy_animation_actions`: search/page the versioned bundled Meshy catalog by name, category, and subcategory with `offset` and `limit` (`1..100`).
+- `create_meshy_animation_task`: apply a non-negative numeric `action_id` to a successful Rigging task. Numeric IDs absent from the bundled catalog are forwarded for Meshy to validate.
+- `poll_meshy_job_status`: retrieve any supported `image-to-3d`, `multi-image-to-3d`, `remesh`, `resize`, `uv-unwrap`, `retexture`, `rig`, or `animate` task.
+- `import_generated_asset_meshy`: import the current signed GLB non-destructively. Rigging supports `default`, `walking`, `walking-armature`, `running`, and `running-armature` output variants.
+
+### Pipeline order and examples
+
+Every creation call returns a stable `task_id` and `task_type`. Poll that reference until `SUCCEEDED`, `FAILED`, or `CANCELED`, then pass the same reference to import. Do not hide credit-consuming asynchronous work behind aggressive polling.
+
+Image generation:
+
+```text
+get_meshy_status()
+generate_meshy_model_from_image(input_image_path="/absolute/chair.png")
+poll_meshy_job_status(task_id="...", task_type="image-to-3d")
+import_generated_asset_meshy(name="Chair", task_id="...", task_type="image-to-3d")
+```
+
+Remesh, UV Unwrap, then Retexture. `uv_task_id` causes the add-on to re-fetch the successful UV task, keep its refreshed signed GLB URL internal, and enable original-UV reuse by default:
+
+```text
+create_meshy_remesh_task(input_task_id="...", topology="triangle", target_polycount=35000)
+poll_meshy_job_status(task_id="...", task_type="remesh")
+create_meshy_uv_unwrap_task(input_task_id="<successful-remesh-id>")
+poll_meshy_job_status(task_id="...", task_type="uv-unwrap")
+create_meshy_retexture_task(uv_task_id="<successful-uv-id>", text_style_prompt="hand-painted ceramic", enable_pbr=true)
+poll_meshy_job_status(task_id="...", task_type="retexture")
+import_generated_asset_meshy(name="TexturedAsset", task_id="...", task_type="retexture")
+```
+
+Resize, Rig, and Animation:
+
+```text
+create_meshy_resize_task(input_task_id="<successful-textured-id>", resize_height=1.8, origin_at="bottom")
+poll_meshy_job_status(task_id="...", task_type="resize")
+create_meshy_rigging_task(input_task_id="<successful-resize-id>", height_meters=1.8)
+poll_meshy_job_status(task_id="...", task_type="rig")
+import_generated_asset_meshy(name="HeroRig", task_id="...", task_type="rig", output_variant="default")
+search_meshy_animation_actions(query="walk", category="WalkAndRun", limit=10)
+create_meshy_animation_task(rig_task_id="<successful-rig-id>", action_id=1)
+poll_meshy_job_status(task_id="...", task_type="animate")
+import_generated_asset_meshy(name="WalkingHero", task_id="...", task_type="animate")
+```
+
+Finish Remesh, Resize, UV, and Retexture before Rigging; Animation always follows Rigging. After import, inspect `world_bounding_box` and imported objects. Rigging and Animation results also report armatures, skinned meshes, Actions, Action frame ranges, and current scene FPS; verification failures must be fixed before treating the character as usable. Import never changes scene FPS or the global frame range.
+
+Meshy task creation consumes credits. Prefer ordinary Blender scaling, decimation, UV editing, materials, or manual rigging when those local operations meet the goal. HTTP 402 means insufficient credits, HTTP 429 means a request-rate or concurrency limit, UV Unwrap HTTP 404 may mean account gating, and Rigging HTTP 422 indicates pose/humanoid validation failure. Signed assets expire, so poll conservatively and import successful tasks promptly.
 
 ## Persistent API credentials
 

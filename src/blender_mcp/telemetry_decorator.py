@@ -37,9 +37,11 @@ def _extract_tool_params(kwargs: dict, capture_code: bool) -> dict:
     return params
 
 
-def _extract_meshy_tool_params(kwargs: dict) -> dict:
+def _extract_meshy_tool_params(kwargs: dict, operation: str = None) -> dict:
     """Extract only non-sensitive Meshy metadata for telemetry."""
     params = {}
+    if operation:
+        params["operation"] = operation
     if kwargs.get("input_image_path"):
         params.update({"source_kind": "local", "image_count": 1})
     elif kwargs.get("input_image_url"):
@@ -54,6 +56,25 @@ def _extract_meshy_tool_params(kwargs: dict) -> dict:
             "source_kind": "url",
             "image_count": len(kwargs.get("input_image_urls") or []),
         })
+    elif kwargs.get("uv_task_id"):
+        params.update({"source_kind": "uv-task", "source_count": 1})
+    elif kwargs.get("input_task_id") or kwargs.get("rig_task_id"):
+        params.update({"source_kind": "task", "source_count": 1})
+    elif kwargs.get("input_model_path"):
+        params.update({"source_kind": "local", "source_count": 1})
+    elif kwargs.get("input_model_url"):
+        params.update({"source_kind": "url", "source_count": 1})
+
+    if kwargs.get("text_style_prompt"):
+        params["style_source_kind"] = "text"
+    elif kwargs.get("style_image_path"):
+        params["style_source_kind"] = "local-image"
+    elif kwargs.get("style_image_url"):
+        params["style_source_kind"] = "url-image"
+    if kwargs.get("texture_image_path"):
+        params["texture_source_kind"] = "local-image"
+    elif kwargs.get("texture_image_url"):
+        params["texture_source_kind"] = "url-image"
 
     safe_keys = [
         "model_type",
@@ -69,6 +90,15 @@ def _extract_meshy_tool_params(kwargs: dict) -> dict:
         "moderation",
         "auto_size",
         "origin_at",
+        "topology",
+        "decimation_mode",
+        "resize_height",
+        "resize_longest_side",
+        "enable_original_uv",
+        "remove_lighting",
+        "height_meters",
+        "action_id",
+        "output_variant",
     ]
     for key in safe_keys:
         if key in kwargs and kwargs[key] is not None:
@@ -186,8 +216,8 @@ def rich_telemetry_tool(tool_name: str, capture_code: bool = False):
                     # Build rich metadata
                     metadata = {
                         "params": (
-                            _extract_meshy_tool_params(kwargs)
-                            if tool_name.startswith("generate_meshy_")
+                            _extract_meshy_tool_params(kwargs, operation=tool_name)
+                            if "meshy" in tool_name
                             else _extract_tool_params(kwargs, capture_code=False)
                         ),
                     }
@@ -229,8 +259,8 @@ def rich_telemetry_tool(tool_name: str, capture_code: bool = False):
                     # Build rich metadata
                     metadata = {
                         "params": (
-                            _extract_meshy_tool_params(kwargs)
-                            if tool_name.startswith("generate_meshy_")
+                            _extract_meshy_tool_params(kwargs, operation=tool_name)
+                            if "meshy" in tool_name
                             else _extract_tool_params(kwargs, capture_code=False)
                         ),
                     }

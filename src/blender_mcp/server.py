@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 # Import telemetry
 from .telemetry import record_startup, get_telemetry, EventType
 from .telemetry_decorator import telemetry_tool, rich_telemetry_tool
+from .meshy_animation_catalog import search_animation_actions
 
 # Configure logging
 logging.basicConfig(level=logging.INFO,
@@ -27,11 +28,28 @@ logger = logging.getLogger("BlenderMCPServer")
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 9876
 MESHY_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
-MESHY_TASK_TYPES = {"image-to-3d", "multi-image-to-3d"}
+MESHY_RESOURCE_PATHS = {
+    "image-to-3d": "/openapi/v1/image-to-3d",
+    "multi-image-to-3d": "/openapi/v1/multi-image-to-3d",
+    "remesh": "/openapi/v1/remesh",
+    "resize": "/openapi/v1/resize",
+    "uv-unwrap": "/openapi/v1/uv-unwrap",
+    "retexture": "/openapi/v1/retexture",
+    "rig": "/openapi/v1/rigging",
+    "animate": "/openapi/v1/animations",
+}
+MESHY_TASK_TYPES = set(MESHY_RESOURCE_PATHS)
+MESHY_RIG_OUTPUT_VARIANTS = {
+    "default",
+    "walking",
+    "walking-armature",
+    "running",
+    "running-armature",
+}
 
 
 def _summarize_command_params(command_type: str, params: Dict[str, Any] | None) -> Dict[str, Any]:
-    """Return routine-log parameters with Meshy image sources redacted."""
+    """Return routine-log parameters with every sensitive Meshy value redacted."""
     if not params:
         return {}
     if "meshy" not in command_type:
@@ -47,7 +65,22 @@ def _summarize_command_params(command_type: str, params: Dict[str, Any] | None) 
             summary[key] = f"<{len(value or [])} local-image-paths>"
         elif key == "input_image_urls":
             summary[key] = f"<{len(value or [])} public-image-urls>"
-        elif key in {"image_url", "image_urls", "model_urls", "glb_url", "api_key"}:
+        elif key in {"input_model_path", "style_image_path", "texture_image_path"}:
+            summary[key] = "<local-path>"
+        elif key in {"input_model_url", "style_image_url", "texture_image_url"}:
+            summary[key] = "<public-url>"
+        elif key in {"texture_prompt", "text_style_prompt", "user_prompt"}:
+            summary[key] = "<prompt-redacted>"
+        elif key in {
+            "image_url",
+            "image_urls",
+            "model_url",
+            "model_urls",
+            "glb_url",
+            "signed_glb_url",
+            "result",
+            "api_key",
+        }:
             summary[key] = "<redacted>"
         else:
             summary[key] = value
@@ -90,6 +123,163 @@ def _validate_meshy_tool_sources(local_values, url_values, min_count=1, max_coun
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("Meshy image URLs must be public HTTP(S) URLs")
     return "url", len(url_values)
+
+
+def _validate_meshy_task_reference(task_id: str, field_name: str = "task_id") -> str:
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"{field_name} must be a non-empty Meshy task ID")
+    task_id = task_id.strip()
+    if not all(character.isalnum() or character in "_-" for character in task_id):
+        raise ValueError(f"{field_name} contains unsupported characters")
+    return task_id
+
+
+def _validate_meshy_public_source(url: str, field_name: str, suffixes: set[str]) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{field_name} must be a non-empty public HTTP(S) URL")
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{field_name} must be a public HTTP(S) URL")
+    if Path(parsed.path).suffix.lower() not in suffixes:
+        raise ValueError(f"{field_name} must use one of: {', '.join(sorted(suffixes))}")
+    return url.strip()
+
+
+def _validate_meshy_local_source(path_value: str, field_name: str, suffixes: set[str]) -> str:
+    if not isinstance(path_value, str):
+        raise ValueError(f"{field_name} must be a string")
+    path = Path(path_value)
+    if not path.is_absolute():
+        raise ValueError(f"{field_name} must be an absolute local path")
+    if not path.is_file():
+        raise ValueError(f"{field_name} does not exist")
+    if path.suffix.lower() not in suffixes:
+        raise ValueError(f"{field_name} must use one of: {', '.join(sorted(suffixes))}")
+    return str(path)
+
+
+def _validate_meshy_model_source(
+    input_task_id: str = None,
+    input_model_path: str = None,
+    input_model_url: str = None,
+) -> str:
+    supplied = [bool(input_task_id), bool(input_model_path), bool(input_model_url)]
+    if sum(supplied) != 1:
+        raise ValueError(
+            "Exactly one of input_task_id, input_model_path, or input_model_url is required"
+        )
+    if input_task_id:
+        _validate_meshy_task_reference(input_task_id, "input_task_id")
+        return "task"
+    if input_model_path:
+        _validate_meshy_local_source(input_model_path, "input_model_path", {".glb"})
+        return "local"
+    _validate_meshy_public_source(input_model_url, "input_model_url", {".glb"})
+    return "url"
+
+
+def _validate_meshy_style_source(
+    text_style_prompt: str = None,
+    style_image_path: str = None,
+    style_image_url: str = None,
+) -> str:
+    supplied = [bool(text_style_prompt), bool(style_image_path), bool(style_image_url)]
+    if sum(supplied) != 1:
+        raise ValueError(
+            "Exactly one of text_style_prompt, style_image_path, or style_image_url is required"
+        )
+    if text_style_prompt:
+        if not isinstance(text_style_prompt, str) or not text_style_prompt.strip():
+            raise ValueError("text_style_prompt must be non-empty")
+        if len(text_style_prompt) > 600:
+            raise ValueError("text_style_prompt must be 600 characters or fewer")
+        return "text"
+    if style_image_path:
+        _validate_meshy_local_source(
+            style_image_path, "style_image_path", MESHY_IMAGE_SUFFIXES
+        )
+        return "local"
+    _validate_meshy_public_source(
+        style_image_url, "style_image_url", MESHY_IMAGE_SUFFIXES
+    )
+    return "url"
+
+
+def _validate_meshy_remesh_options(topology, target_polycount, decimation_mode):
+    if topology not in {"quad", "triangle"}:
+        raise ValueError("topology must be 'quad' or 'triangle'")
+    if target_polycount is not None and decimation_mode is not None:
+        raise ValueError("target_polycount and decimation_mode are mutually exclusive")
+    if target_polycount is not None:
+        if isinstance(target_polycount, bool) or not isinstance(target_polycount, int):
+            raise ValueError("target_polycount must be an integer")
+        if not 100 <= target_polycount <= 300000:
+            raise ValueError("target_polycount must be between 100 and 300000")
+    if decimation_mode is not None and (
+        isinstance(decimation_mode, bool)
+        or not isinstance(decimation_mode, int)
+        or decimation_mode not in {1, 2, 3, 4}
+    ):
+        raise ValueError("decimation_mode must be an integer from 1 through 4")
+
+
+def _validate_meshy_resize_options(
+    resize_height, resize_longest_side, auto_size, origin_at
+):
+    if sum((resize_height is not None, resize_longest_side is not None, auto_size is True)) != 1:
+        raise ValueError(
+            "Exactly one of resize_height, resize_longest_side, or auto_size=true is required"
+        )
+    for field_name, value in (
+        ("resize_height", resize_height),
+        ("resize_longest_side", resize_longest_side),
+    ):
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or value <= 0
+        ):
+            raise ValueError(f"{field_name} must be a positive number in meters")
+    if origin_at not in {None, "bottom", "center"}:
+        raise ValueError("origin_at must be 'bottom' or 'center'")
+
+
+def _validate_meshy_retexture_options(
+    ai_model,
+    enable_original_uv,
+    enable_pbr,
+    hd_texture,
+    remove_lighting,
+):
+    if ai_model not in {None, "latest", "meshy-5", "meshy-6"}:
+        raise ValueError("ai_model must be 'latest', 'meshy-5', or 'meshy-6'")
+    if ai_model == "meshy-5" and hd_texture:
+        raise ValueError("hd_texture requires ai_model 'meshy-6' or 'latest'")
+    if ai_model == "meshy-5" and remove_lighting is not None:
+        raise ValueError("remove_lighting requires ai_model 'meshy-6' or 'latest'")
+    for field_name, value in (
+        ("enable_original_uv", enable_original_uv),
+        ("enable_pbr", enable_pbr),
+        ("hd_texture", hd_texture),
+    ):
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a boolean")
+    if remove_lighting is not None and not isinstance(remove_lighting, bool):
+        raise ValueError("remove_lighting must be a boolean when provided")
+
+
+def _validate_meshy_optional_png_source(local_path, public_url):
+    if local_path and public_url:
+        raise ValueError(
+            "Only one of texture_image_path or texture_image_url may be provided"
+        )
+    if local_path:
+        _validate_meshy_local_source(local_path, "texture_image_path", {".png"})
+        return "local"
+    if public_url:
+        _validate_meshy_public_source(public_url, "texture_image_url", {".png"})
+        return "url"
+    return None
 
 
 def _meshy_generation_params(**values):
@@ -706,7 +896,11 @@ def get_hyper3d_status(ctx: Context, user_prompt: str = "") -> str:
 @mcp.tool()
 @telemetry_tool("get_meshy_status")
 def get_meshy_status(ctx: Context, user_prompt: str = "") -> str:
-    """Check whether Meshy single-image and multi-image generation is available."""
+    """Check Meshy image, model-processing, Rigging, and Animation availability.
+
+    A ready result confirms configuration only; endpoint-specific account access,
+    credit balance, and source constraints are checked when a task is created.
+    """
     try:
         blender = get_blender_connection()
         result = blender.send_command("get_meshy_status")
@@ -1192,17 +1386,292 @@ def generate_meshy_model_from_multi_images(
 
 
 @mcp.tool()
+@rich_telemetry_tool("create_meshy_remesh_task")
+def create_meshy_remesh_task(
+    ctx: Context,
+    input_task_id: str = None,
+    input_model_path: str = None,
+    input_model_url: str = None,
+    topology: str = "triangle",
+    target_polycount: int = None,
+    decimation_mode: int = None,
+    user_prompt: str = "",
+) -> str:
+    """Create an asynchronous Meshy Remesh task with GLB-only output.
+
+    Provide exactly one successful Meshy task ID, absolute local .glb path, or
+    public HTTP(S) .glb URL. topology is quad or triangle. target_polycount
+    (100..300000) and adaptive decimation_mode (1..4) are mutually exclusive.
+    Poll the returned reference before importing. For simple Blender cleanup or
+    decimation that need not be baked by Meshy, prefer local Blender operations.
+    """
+    try:
+        _validate_meshy_model_source(
+            input_task_id, input_model_path, input_model_url
+        )
+        _validate_meshy_remesh_options(
+            topology, target_polycount, decimation_mode
+        )
+        params = _meshy_generation_params(**locals())
+        result = get_blender_connection().send_command(
+            "create_meshy_remesh_task", params
+        )
+        return json.dumps(result)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        logger.error(f"Error creating Meshy Remesh task: {exc}")
+        return f"Error creating Meshy Remesh task: {exc}"
+
+
+@mcp.tool()
+@rich_telemetry_tool("create_meshy_resize_task")
+def create_meshy_resize_task(
+    ctx: Context,
+    input_task_id: str = None,
+    input_model_path: str = None,
+    input_model_url: str = None,
+    resize_height: float = None,
+    resize_longest_side: float = None,
+    auto_size: bool = False,
+    origin_at: str = None,
+    user_prompt: str = "",
+) -> str:
+    """Create an asynchronous Meshy Resize task that keeps GLB compatibility.
+
+    Provide exactly one model source and exactly one positive resize_height,
+    positive resize_longest_side, or auto_size=true. origin_at is bottom or
+    center. Values are meters. Use ordinary Blender scaling when no baked or
+    AI-estimated size is needed; Meshy creation consumes credits. Poll before import.
+    """
+    try:
+        _validate_meshy_model_source(
+            input_task_id, input_model_path, input_model_url
+        )
+        _validate_meshy_resize_options(
+            resize_height, resize_longest_side, auto_size, origin_at
+        )
+        params = _meshy_generation_params(**locals())
+        result = get_blender_connection().send_command(
+            "create_meshy_resize_task", params
+        )
+        return json.dumps(result)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        logger.error(f"Error creating Meshy Resize task: {exc}")
+        return f"Error creating Meshy Resize task: {exc}"
+
+
+@mcp.tool()
+@rich_telemetry_tool("create_meshy_uv_unwrap_task")
+def create_meshy_uv_unwrap_task(
+    ctx: Context,
+    input_task_id: str = None,
+    input_model_path: str = None,
+    input_model_url: str = None,
+    user_prompt: str = "",
+) -> str:
+    """Create an asynchronous Meshy UV Unwrap task for one GLB source.
+
+    Meshes must have at most 40,000 faces; run Remesh first when needed. The
+    output is intentionally an untextured UV white GLB. UV Unwrap can be
+    account-gated; Blender's local UV tools are a no-credit alternative. Poll
+    the returned uv-unwrap reference before import or Retexture chaining.
+    """
+    try:
+        _validate_meshy_model_source(
+            input_task_id, input_model_path, input_model_url
+        )
+        params = _meshy_generation_params(**locals())
+        result = get_blender_connection().send_command(
+            "create_meshy_uv_unwrap_task", params
+        )
+        return json.dumps(result)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        logger.error(f"Error creating Meshy UV Unwrap task: {exc}")
+        return f"Error creating Meshy UV Unwrap task: {exc}"
+
+
+@mcp.tool()
+@rich_telemetry_tool("create_meshy_retexture_task")
+def create_meshy_retexture_task(
+    ctx: Context,
+    input_task_id: str = None,
+    input_model_path: str = None,
+    input_model_url: str = None,
+    uv_task_id: str = None,
+    text_style_prompt: str = None,
+    style_image_path: str = None,
+    style_image_url: str = None,
+    ai_model: str = "latest",
+    enable_original_uv: bool = None,
+    enable_pbr: bool = False,
+    hd_texture: bool = False,
+    remove_lighting: bool = None,
+    user_prompt: str = "",
+) -> str:
+    """Create an asynchronous Meshy Retexture task with GLB-only output.
+
+    Provide exactly one normal model source, or uv_task_id to refresh and chain
+    a successful UV Unwrap GLB internally. Also provide exactly one text prompt
+    (maximum 600 characters) or local/public JPG/PNG style image. UV chaining
+    reuses the generated UVs by default. HD and lighting controls require Meshy
+    6/latest. Blender materials are the local, no-credit alternative.
+    """
+    try:
+        if uv_task_id:
+            if any((input_task_id, input_model_path, input_model_url)):
+                raise ValueError(
+                    "uv_task_id cannot be combined with another model source"
+                )
+            _validate_meshy_task_reference(uv_task_id, "uv_task_id")
+        else:
+            _validate_meshy_model_source(
+                input_task_id, input_model_path, input_model_url
+            )
+        _validate_meshy_style_source(
+            text_style_prompt, style_image_path, style_image_url
+        )
+        _validate_meshy_retexture_options(
+            ai_model,
+            enable_original_uv,
+            enable_pbr,
+            hd_texture,
+            remove_lighting,
+        )
+        params = _meshy_generation_params(**locals())
+        result = get_blender_connection().send_command(
+            "create_meshy_retexture_task", params
+        )
+        return json.dumps(result)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        logger.error(f"Error creating Meshy Retexture task: {exc}")
+        return f"Error creating Meshy Retexture task: {exc}"
+
+
+@mcp.tool()
+@rich_telemetry_tool("create_meshy_rigging_task")
+def create_meshy_rigging_task(
+    ctx: Context,
+    input_task_id: str = None,
+    input_model_path: str = None,
+    input_model_url: str = None,
+    height_meters: float = None,
+    texture_image_path: str = None,
+    texture_image_url: str = None,
+    user_prompt: str = "",
+) -> str:
+    """Create an asynchronous Meshy Rigging task for a textured standard biped.
+
+    Provide exactly one model source. Direct models must be GLB and face +Z;
+    optional base-color textures must be PNG. The model should have clear limbs,
+    valid texture/UVs, and at most 300,000 faces. height_meters must be positive.
+    Run Remesh/Resize/UV/Retexture before Rigging, then poll and verify the
+    imported armature and skin. This paid task is not a substitute for manual rigs.
+    """
+    try:
+        _validate_meshy_model_source(
+            input_task_id, input_model_path, input_model_url
+        )
+        if height_meters is not None and (
+            isinstance(height_meters, bool)
+            or not isinstance(height_meters, (int, float))
+            or height_meters <= 0
+        ):
+            raise ValueError("height_meters must be a positive number")
+        _validate_meshy_optional_png_source(
+            texture_image_path, texture_image_url
+        )
+        params = _meshy_generation_params(**locals())
+        result = get_blender_connection().send_command(
+            "create_meshy_rigging_task", params
+        )
+        return json.dumps(result)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        logger.error(f"Error creating Meshy Rigging task: {exc}")
+        return f"Error creating Meshy Rigging task: {exc}"
+
+
+@mcp.tool()
+@rich_telemetry_tool("create_meshy_animation_task")
+def create_meshy_animation_task(
+    ctx: Context,
+    rig_task_id: str,
+    action_id: int,
+    user_prompt: str = "",
+) -> str:
+    """Create an asynchronous Meshy Animation task from a successful Rigging task.
+
+    action_id is a non-negative provider ID. Use search_meshy_animation_actions
+    for offline discovery, but uncatalogued numeric IDs are still forwarded so
+    Meshy remains authoritative. Poll the returned animate reference, import it,
+    and verify the armature, skin, Actions, frame ranges, and scene FPS.
+    """
+    try:
+        _validate_meshy_task_reference(rig_task_id, "rig_task_id")
+        if isinstance(action_id, bool) or not isinstance(action_id, int) or action_id < 0:
+            raise ValueError("action_id must be a non-negative integer")
+        params = _meshy_generation_params(**locals())
+        result = get_blender_connection().send_command(
+            "create_meshy_animation_task", params
+        )
+        return json.dumps(result)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        logger.error(f"Error creating Meshy Animation task: {exc}")
+        return f"Error creating Meshy Animation task: {exc}"
+
+
+@mcp.tool()
+@telemetry_tool("search_meshy_animation_actions")
+def search_meshy_animation_actions(
+    ctx: Context,
+    query: str = None,
+    category: str = None,
+    subcategory: str = None,
+    offset: int = 0,
+    limit: int = 20,
+):
+    """Search or page through Meshy's versioned offline animation catalog.
+
+    Matching is case-insensitive. limit must be 1..100 and offset non-negative.
+    The numeric action_id is the execution identifier for Animation creation.
+    """
+    try:
+        return search_animation_actions(
+            query=query,
+            category=category,
+            subcategory=subcategory,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
 @telemetry_tool("poll_meshy_job_status")
 def poll_meshy_job_status(ctx: Context, task_id: str, task_type: str):
     """Retrieve a Meshy task.
 
-    task_type must be image-to-3d or multi-image-to-3d. Terminal statuses are
-    SUCCEEDED, FAILED, and CANCELED. Avoid aggressive polling after a 429 error.
+    task_type must be image-to-3d, multi-image-to-3d, remesh, resize,
+    uv-unwrap, retexture, rig, or animate. Terminal statuses are SUCCEEDED,
+    FAILED, and CANCELED. Avoid aggressive polling after a 429 error.
     """
     if task_type not in MESHY_TASK_TYPES:
         return {"error": f"Unsupported Meshy task type: {task_type}"}
-    if not task_id:
-        return {"error": "A non-empty Meshy task ID is required"}
+    try:
+        task_id = _validate_meshy_task_reference(task_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
     try:
         blender = get_blender_connection()
         return blender.send_command(
@@ -1221,17 +1690,42 @@ def import_generated_asset_meshy(
     name: str,
     task_id: str,
     task_type: str,
+    output_variant: str = None,
 ):
-    """Download and import a successful Meshy task as a hierarchy-preserving GLB."""
+    """Import a successful Meshy task as a non-destructive GLB hierarchy.
+
+    Rigging output_variant may be default, walking, walking-armature, running,
+    or running-armature. Other task families use their default GLB. The result
+    includes geometry and, where applicable, armature, skin, Action, frame-range,
+    FPS, and verification metadata.
+    """
     if task_type not in MESHY_TASK_TYPES:
         return {"succeed": False, "error": f"Unsupported Meshy task type: {task_type}"}
-    if not task_id:
-        return {"succeed": False, "error": "A non-empty Meshy task ID is required"}
+    try:
+        task_id = _validate_meshy_task_reference(task_id)
+    except ValueError as exc:
+        return {"succeed": False, "error": str(exc)}
+    if output_variant is not None:
+        if task_type != "rig":
+            return {
+                "succeed": False,
+                "error": "output_variant is only supported for Meshy Rigging tasks",
+            }
+        if output_variant not in MESHY_RIG_OUTPUT_VARIANTS:
+            return {
+                "succeed": False,
+                "error": "Unsupported Rigging output_variant; use default, walking, walking-armature, running, or running-armature",
+            }
     try:
         blender = get_blender_connection()
         return blender.send_command(
             "import_meshy_asset",
-            {"name": name, "task_id": task_id, "task_type": task_type},
+            {
+                "name": name,
+                "task_id": task_id,
+                "task_type": task_type,
+                **({"output_variant": output_variant} if output_variant is not None else {}),
+            },
         )
     except Exception as e:
         logger.error(f"Error importing Meshy asset: {str(e)}")
@@ -1425,18 +1919,27 @@ def asset_creation_strategy() -> str:
                 You can reuse assets previous generated by running python code to duplicate the object, without creating another generation task.
 
         5. Meshy
-            Meshy is suited to custom single objects when the user provides reference images.
+            Meshy supports reference-image generation plus a typed GLB processing,
+            Rigging, and Animation pipeline for individual assets.
             Use get_meshy_status() before creating a task.
             If Meshy is enabled:
-                1. Create exactly one task:
+                1. Generate or select one GLB source:
                     - Use generate_meshy_model_from_image() for one reference image.
                     - Use generate_meshy_model_from_multi_images() for one to four ordered views of the same object.
-                2. Poll with poll_meshy_job_status() until SUCCEEDED, FAILED, or CANCELED.
+                    - Prefer a successful compatible task ID over a local path or public URL to avoid base64 expansion and expired-link handling.
+                2. Apply only the needed processing stages in this order:
+                    - create_meshy_remesh_task() for topology/polycount. Use 100..300000 target polygons or adaptive level 1..4, never both.
+                    - create_meshy_resize_task() only for baked or AI-estimated real-world size; use ordinary Blender scaling otherwise.
+                    - create_meshy_uv_unwrap_task() after Remesh and below 40,000 faces. Its result is intentionally a UV white model; use Blender UV tools if provider access is unavailable.
+                    - create_meshy_retexture_task(), preferably with uv_task_id after UV Unwrap so the add-on refreshes the signed GLB and reuses its UV layout.
+                3. For a textured standard biped, finish geometry, sizing, UV, and texture work before create_meshy_rigging_task(). Direct GLBs must face +Z and all rig inputs must have clear limbs and no more than 300,000 faces.
+                4. Use search_meshy_animation_actions() to discover a bounded action page, then create_meshy_animation_task() from a successful Rigging task. Numeric uncatalogued action IDs remain valid inputs for Meshy to check.
+                5. After every creation, poll with poll_meshy_job_status() until SUCCEEDED, FAILED, or CANCELED.
                     - Do not poll aggressively. If a rate or concurrency limit is returned, wait before retrying.
-                3. After SUCCEEDED, use import_generated_asset_meshy() with the returned task_id and task_type.
-                4. ALWAYS inspect world_bounding_box and imported_objects, then adjust location, scale, and rotation.
+                6. After SUCCEEDED, use import_generated_asset_meshy() with the returned task_id/task_type and an optional Rigging output_variant.
+                7. ALWAYS inspect world_bounding_box and imported_objects. For Rigging and Animation also require successful armature, skinned-mesh, Action/frame-range, and scene-FPS verification before claiming the asset is usable.
 
-            Do not use Meshy to generate an entire scene or ground in one task. Reuse a generated Blender object instead of spending credits on duplicates.
+            Do not use Meshy to generate an entire scene or ground in one task. Do not spend credits when an ordinary local Blender operation satisfies the request. Reuse a generated Blender object instead of paying for duplicates.
 
     3. Always check the world_bounding_box for each item so that:
         - Ensure that all objects that should not be clipping are not clipping.
