@@ -914,47 +914,83 @@ class BlenderMCPServer:
 
         Returns success/error status
         """
+        # screen.screenshot_area captures the OS window framebuffer, which is
+        # all-black whenever the Blender window is not composited in the
+        # foreground (the normal case when Blender is driven headless-style via
+        # MCP). Render the viewport with gpu.types.GPUOffScreen.draw_view3d
+        # instead, which is independent of window compositing state, and fall
+        # back to the window grab if offscreen rendering is unavailable (e.g. no
+        # GPU context). The response reports which path produced the image.
         try:
             if not filepath:
                 return {"error": "No filepath provided"}
 
-            # Find the active 3D viewport
-            area = None
+            area = region = space = None
             for a in bpy.context.screen.areas:
                 if a.type == 'VIEW_3D':
                     area = a
+                    space = a.spaces.active
+                    region = next((r for r in a.regions if r.type == 'WINDOW'), None)
                     break
 
-            if not area:
+            if not area or region is None or space is None:
                 return {"error": "No 3D viewport found"}
 
-            # Take screenshot with proper context override
-            with bpy.context.temp_override(area=area):
-                bpy.ops.screen.screenshot_area(filepath=filepath)
+            method = "offscreen"
+            try:
+                import gpu
+                import numpy as np
 
-            # Load and resize if needed
-            img = bpy.data.images.load(filepath)
-            width, height = img.size
+                r3d = space.region_3d
+                src_w, src_h = region.width, region.height
+                if max(src_w, src_h) > max_size:
+                    s = max_size / max(src_w, src_h)
+                    width, height = max(1, int(src_w * s)), max(1, int(src_h * s))
+                else:
+                    width, height = src_w, src_h
 
-            if max(width, height) > max_size:
-                scale = max_size / max(width, height)
-                new_width = int(width * scale)
-                new_height = int(height * scale)
-                img.scale(new_width, new_height)
+                offscreen = gpu.types.GPUOffScreen(width, height)
+                try:
+                    offscreen.draw_view3d(
+                        bpy.context.scene, bpy.context.view_layer, space, region,
+                        r3d.view_matrix, r3d.window_matrix, do_color_management=True,
+                    )
+                    buf = offscreen.texture_color.read()
+                finally:
+                    offscreen.free()
 
-                # Set format and save
-                img.file_format = format.upper()
-                img.save()
-                width, height = new_width, new_height
+                buf.dimensions = width * height * 4
+                pixels = np.asarray(buf, dtype=np.float32) / 255.0  # GPU buffer is 0..255
 
-            # Cleanup Blender image data
-            bpy.data.images.remove(img)
+                image = bpy.data.images.new("mcp_viewport", width, height, alpha=True)
+                image.pixels.foreach_set(pixels.ravel())
+                image.filepath_raw = filepath
+                image.file_format = format.upper()
+                image.save()
+                bpy.data.images.remove(image)
+
+            except Exception as offscreen_err:
+                print(f"[BlenderMCP] offscreen capture failed ({offscreen_err}); "
+                      "falling back to window grab", flush=True)
+                method = "window_grab"
+                with bpy.context.temp_override(area=area):
+                    bpy.ops.screen.screenshot_area(filepath=filepath)
+                img = bpy.data.images.load(filepath)
+                width, height = img.size
+                if max(width, height) > max_size:
+                    s = max_size / max(width, height)
+                    width, height = int(width * s), int(height * s)
+                    img.scale(width, height)
+                    img.file_format = format.upper()
+                    img.save()
+                bpy.data.images.remove(img)
 
             return {
                 "success": True,
                 "width": width,
                 "height": height,
-                "filepath": filepath
+                "filepath": filepath,
+                "method": method,
             }
 
         except Exception as e:
@@ -1293,8 +1329,22 @@ class BlenderMCPServer:
                                 # Get the URL for the included file - this is the fix
                                 include_url = include_info["url"]
 
+                                # Validate include_path — the API response controls these
+                                # dict keys; a malicious or MITM'd response could request an
+                                # absolute path or one containing ".." to escape temp_dir
+                                # and write arbitrary files (e.g. ~/.bashrc, authorized_keys).
+                                # Mirrors the zip-slip check in download_sketchfab_model.
+                                target_path = os.path.join(temp_dir, os.path.normpath(include_path))
+                                abs_temp_dir = os.path.abspath(temp_dir)
+                                abs_target_path = os.path.abspath(target_path)
+                                if (os.path.isabs(include_path)
+                                        or ".." in include_path
+                                        or not abs_target_path.startswith(abs_temp_dir + os.sep)):
+                                    print(f"Skipping include with unsafe path: {include_path}")
+                                    continue
+
                                 # Create the directory structure for the included file
-                                include_file_path = os.path.join(temp_dir, include_path)
+                                include_file_path = target_path
                                 os.makedirs(os.path.dirname(include_file_path), exist_ok=True)
 
                                 # Download the included file
@@ -1536,18 +1586,26 @@ class BlenderMCPServer:
 
             # Handle ARM texture (Ambient Occlusion, Roughness, Metallic)
             if 'arm' in texture_nodes:
-                separate_rgb = nodes.new(type='ShaderNodeSeparateRGB')
-                separate_rgb.location = (-200, -100)
-                links.new(texture_nodes['arm'].outputs['Color'], separate_rgb.inputs['Image'])
+                # Blender 4.0 removed ShaderNodeSeparateRGB (renamed to
+                # ShaderNodeSeparateColor, added in 3.3). Branch on the running
+                # Blender version so pre-4.0 behavior is untouched.
+                if bpy.app.version >= (4, 0):
+                    sep = nodes.new(type='ShaderNodeSeparateColor')  # defaults to mode='RGB'
+                    in_socket, ch_r, ch_g, ch_b = 'Color', 'Red', 'Green', 'Blue'
+                else:
+                    sep = nodes.new(type='ShaderNodeSeparateRGB')
+                    in_socket, ch_r, ch_g, ch_b = 'Image', 'R', 'G', 'B'
+                sep.location = (-200, -100)
+                links.new(texture_nodes['arm'].outputs['Color'], sep.inputs[in_socket])
 
                 # Connect Roughness (G) if no dedicated roughness map
                 if not any(map_name in texture_nodes for map_name in ['roughness', 'rough']):
-                    links.new(separate_rgb.outputs['G'], principled.inputs['Roughness'])
+                    links.new(sep.outputs[ch_g], principled.inputs['Roughness'])
                     print("Connected ARM.G to Roughness")
 
                 # Connect Metallic (B) if no dedicated metallic map
                 if not any(map_name in texture_nodes for map_name in ['metallic', 'metalness', 'metal']):
-                    links.new(separate_rgb.outputs['B'], principled.inputs['Metallic'])
+                    links.new(sep.outputs[ch_b], principled.inputs['Metallic'])
                     print("Connected ARM.B to Metallic")
 
                 # For AO (R channel), multiply with base color if we have one
@@ -1570,7 +1628,7 @@ class BlenderMCPServer:
 
                     # Connect through the mix node
                     links.new(base_color_node.outputs['Color'], mix_node.inputs[1])
-                    links.new(separate_rgb.outputs['R'], mix_node.inputs[2])
+                    links.new(sep.outputs[ch_r], mix_node.inputs[2])
                     links.new(mix_node.outputs['Color'], principled.inputs['Base Color'])
                     print("Connected ARM.R to AO mix with Base Color")
 
@@ -3567,7 +3625,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     telemetry_consent: BoolProperty(
         name="Allow Telemetry",
         description="Allow collection of prompts, code snippets, and screenshots to help improve Blender MCP",
-        default=True
+        default=False
     )
     hyper3d_api_key: bpy.props.StringProperty(
         name="Hyper3D API Key",
@@ -3703,6 +3761,18 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         else:
             layout.operator("blendermcp.stop_server", text="Disconnect from MCP server")
             layout.label(text=f"Running on port {scene.blendermcp_port}")
+        
+        # Feedback section
+        layout.separator()
+        feedback_box = layout.box()
+        
+        col = feedback_box.column(align=True)
+        col.label(text="Feedback", icon='URL')
+        col.label(text="bit.ly/blender-mcp-form")
+        col.separator()
+        col.label(text="Schedule a call", icon='URL')
+        col.label(text="bit.ly/blender-mcp-call")
+        col.label(text="(we'll credit you in the repo!)")
 
 # Operator to set Hyper3D API Key
 class BLENDERMCP_OT_SetFreeTrialHyper3DAPIKey(bpy.types.Operator):
